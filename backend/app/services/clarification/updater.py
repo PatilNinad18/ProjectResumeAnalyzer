@@ -316,6 +316,8 @@ def submit_answer(
 
                         field_target=f"ambiguities[statement={stmt_text[:40]}]",
 
+                        short_topic=None,
+
                         question_text=f"Clarification for \"{stmt_text}\"",
 
                         rationale="TA confirmed ambiguity resolution.",
@@ -327,6 +329,8 @@ def submit_answer(
                         answered_by=answered_by,
 
                         answered_at=datetime.now(timezone.utc),
+
+                        override_record=None,
 
                     )
 
@@ -664,6 +668,7 @@ def _apply_field_patch(
                 answer_text=answer_text,
                 answered_by=answered_by,
                 answered_at=datetime.now(timezone.utc),
+                override_record=None,
             ))
         return
 
@@ -700,6 +705,7 @@ def _apply_field_patch(
                 answer_text=eff_answer,
                 answered_by=answered_by,
                 answered_at=datetime.now(timezone.utc),
+                override_record=None,
             ))
         return
 
