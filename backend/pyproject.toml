@@ -1,0 +1,6 @@
+[tool.pyrefly]
+search-path = ["."]
+search_path = ["."]
+
+[tool.pyright]
+extraPaths = ["."]

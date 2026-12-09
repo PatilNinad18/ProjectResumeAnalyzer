@@ -4,6 +4,8 @@ import {
   triggerScreening,
   fetchScreeningLeaderboard,
   fetchCandidateDetail,
+  fetchScreeningPolicy,
+  suggestScreeningPolicy,
   deleteCandidateResume,
   saveScreeningOverride,
   updateScreeningPolicy,
@@ -12,6 +14,8 @@ import {
   type BatchResumeUploadResponse,
   type ScreeningLeaderboardResponse,
   type ScreeningOverrideRequest,
+  type ScreeningPolicyResponse,
+  type JDEvaluationPolicy,
 } from "@/lib/screening_api";
 
 export type SortKey = "rank" | "score" | "tier" | "name" | "experience";
@@ -22,7 +26,10 @@ export interface UseCandidateScreeningReturn {
   jdId: string | null;
   candidates: ScreeningLeaderboardItem[];
   totalCandidates: number;
-  screeningSpec: Pick<ScreeningLeaderboardResponse, "spec_version_id" | "specification_version" | "spec_finalized" | "criteria"> | null;
+  screeningSpec: Pick<ScreeningLeaderboardResponse, "spec_version_id" | "specification_version" | "spec_finalized" | "criteria" | "policy" | "policy_status"> | null;
+  policyResponse: ScreeningPolicyResponse | null;
+  blindMode: boolean;
+  setBlindMode: (blind: boolean) => void;
   selectedCandidate: CandidateEvaluationDetail | null;
   isDrawerOpen: boolean;
   isUploading: boolean;
@@ -40,7 +47,8 @@ export interface UseCandidateScreeningReturn {
   openCandidateDetail: (resumeId: string, evaluationId?: string) => Promise<void>;
   handleScreenCandidate: (resumeId: string) => Promise<void>;
   handleOverride: (body: ScreeningOverrideRequest) => Promise<void>;
-  handlePolicyChange: (criticalIds: string[]) => Promise<void>;
+  handlePolicyChange: (criticalIds: string[], policy?: JDEvaluationPolicy) => Promise<void>;
+  handleSuggestPolicy: () => Promise<void>;
   closeDrawer: () => void;
   handleDeleteCandidate: (resumeId: string) => Promise<void>;
   setSortKey: (k: SortKey) => void;
@@ -57,6 +65,8 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
   const [candidates, setCandidates] = useState<ScreeningLeaderboardItem[]>([]);
   const [totalCandidates, setTotalCandidates] = useState(0);
   const [screeningSpec, setScreeningSpec] = useState<UseCandidateScreeningReturn["screeningSpec"]>(null);
+  const [policyResponse, setPolicyResponse] = useState<ScreeningPolicyResponse | null>(null);
+  const [blindMode, setBlindMode] = useState<boolean>(false);
   const [selectedCandidate, setSelectedCandidate] = useState<CandidateEvaluationDetail | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -78,6 +88,7 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
     setCandidates([]);
     setTotalCandidates(0);
     setScreeningSpec(null);
+    setPolicyResponse(null);
     setJdIdState(id);
     currentJdIdRef.current = id;
   }, []);
@@ -86,15 +97,17 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
     const id = currentJdIdRef.current;
     if (!id) return;
     try {
-      const data = await fetchScreeningLeaderboard(id);
+      const data = await fetchScreeningLeaderboard(id, blindMode);
       if (currentJdIdRef.current !== id) return;
       setCandidates(data.candidates);
       setTotalCandidates(data.total_candidates);
       setScreeningSpec(data);
+      const pol = await fetchScreeningPolicy(id).catch(() => null);
+      if (currentJdIdRef.current === id && pol) setPolicyResponse(pol);
     } catch (e: unknown) {
       // silently fail during polling to avoid UI flicker
     }
-  }, []);
+  }, [blindMode]);
 
   const isPolling = candidates.some(
     (candidate) => candidate.evaluation_id !== null && (candidate.status === "QUEUED" || candidate.status === "ANALYZING")
@@ -161,7 +174,7 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
     setIsLoadingDetail(true);
     setIsDrawerOpen(true);
     try {
-      const detail = await fetchCandidateDetail(id, resumeId, evaluationId);
+      const detail = await fetchCandidateDetail(id, resumeId, evaluationId, blindMode);
       if (detailRequestRef.current === request) setSelectedCandidate(detail);
     } catch (e: unknown) {
       if (detailRequestRef.current === request) {
@@ -171,7 +184,7 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
     } finally {
       if (detailRequestRef.current === request) setIsLoadingDetail(false);
     }
-  }, []);
+  }, [blindMode]);
 
   const closeDrawer = useCallback(() => {
     detailRequestRef.current++;
@@ -194,13 +207,20 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
     if (detailRequestRef.current === request) await openCandidateDetail(resumeId);
   }, [openCandidateDetail, refreshLeaderboard, selectedCandidate]);
 
-  const handlePolicyChange = useCallback(async (criticalIds: string[]) => {
+  const handlePolicyChange = useCallback(async (criticalIds: string[], policy?: JDEvaluationPolicy) => {
     const id = currentJdIdRef.current;
-    const specId = screeningSpec?.spec_version_id;
+    const specId = policyResponse?.spec_version_id ?? screeningSpec?.spec_version_id;
     if (!id || !specId) throw new Error("Open the current finalized specification.");
-    await updateScreeningPolicy(id, specId, criticalIds);
+    await updateScreeningPolicy(id, specId, criticalIds, policy);
     await refreshLeaderboard();
-  }, [refreshLeaderboard, screeningSpec]);
+  }, [policyResponse, refreshLeaderboard, screeningSpec]);
+
+  const handleSuggestPolicy = useCallback(async () => {
+    const id = currentJdIdRef.current;
+    if (!id) return;
+    const suggested = await suggestScreeningPolicy(id, false);
+    if (currentJdIdRef.current === id) setPolicyResponse(suggested);
+  }, []);
 
   const handleDeleteCandidate = useCallback(async (resumeId: string) => {
     const id = currentJdIdRef.current;
@@ -241,11 +261,11 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
   })();
 
   return {
-    jdId, candidates, totalCandidates, screeningSpec, selectedCandidate, isDrawerOpen,
+    jdId, candidates, totalCandidates, screeningSpec, policyResponse, blindMode, setBlindMode, selectedCandidate, isDrawerOpen,
     isUploading, isScreening, isPolling, isLoadingDetail, uploadResult, error,
     sortKey, tierFilter,
     setJdId, handleUpload, handleScreenAll, openCandidateDetail, closeDrawer, handleScreenCandidate,
-    handleOverride, handlePolicyChange,
+    handleOverride, handlePolicyChange, handleSuggestPolicy,
     handleDeleteCandidate, setSortKey, setTierFilter, setError, refreshLeaderboard,
     filteredAndSorted,
   };

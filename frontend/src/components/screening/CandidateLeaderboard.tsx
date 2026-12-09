@@ -8,6 +8,8 @@ interface CandidateLeaderboardProps {
   totalCandidates: number;
   sortKey: SortKey;
   tierFilter: TierFilter;
+  blindMode?: boolean;
+  onToggleBlindMode?: (blind: boolean) => void;
   onSortChange: (key: string) => void;
   onTierFilterChange: (filter: string) => void;
   onSelectCandidate: (resumeId: string) => void;
@@ -63,9 +65,16 @@ function StatusPill({ status }: { status: ScreeningStatus }) {
 
 export default function CandidateLeaderboard({
   candidates, totalCandidates, sortKey, tierFilter,
+  blindMode: controlledBlind, onToggleBlindMode,
   onSortChange, onTierFilterChange, onSelectCandidate, onDeleteCandidate,
 }: CandidateLeaderboardProps) {
-  const [blindMode, setBlindMode] = useState(false);
+  const [localBlind, setLocalBlind] = useState(false);
+  const blindMode = controlledBlind ?? localBlind;
+  const toggleBlind = () => {
+    const next = !blindMode;
+    if (onToggleBlindMode) onToggleBlindMode(next);
+    else setLocalBlind(next);
+  };
   return (
     <div className={styles.leaderboardCard}>
       {/* Controls */}
@@ -86,7 +95,7 @@ export default function CandidateLeaderboard({
           <button
             type="button"
             className={`${styles.blindToggleBtn} ${blindMode ? styles.blindToggleActive : ""}`}
-            onClick={() => setBlindMode(!blindMode)}
+            onClick={toggleBlind}
             title="Toggle Blind Screening Mode to mask candidate names, emails, and filenames"
           >
             {blindMode ? "🙈 Blind Mode ON" : "👁️ Blind Mode OFF"}
@@ -188,6 +197,15 @@ export default function CandidateLeaderboard({
                           />
                         </div>
                       </div> : "—"}
+                      {c.category_scores_summary && Object.keys(c.category_scores_summary).length > 0 && (
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                          {Object.entries(c.category_scores_summary).slice(0, 3).map(([cat, pct]) => (
+                            <span key={cat} style={{ fontSize: "0.68rem", color: "#4b5563", background: "#f3f4f6", padding: "1px 6px", borderRadius: 4 }}>
+                              {cat.split("_")[0]}: {Math.round(pct)}%
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </td>
                     <td className={styles.expCell}>
                       {c.total_experience_years != null ? `${c.total_experience_years}y` : "—"}
@@ -200,6 +218,11 @@ export default function CandidateLeaderboard({
                       ) : c.rank != null ? (
                         <span className={styles.noGap}>✓ None</span>
                       ) : null}
+                      {(c.review_signals_count ?? 0) > 0 && (
+                        <span className={styles.statusPill} title="Non-scoring review signal present">
+                          ⚠️ {c.review_signals_count} review note{c.review_signals_count === 1 ? "" : "s"}
+                        </span>
+                      )}
                     </td>
                     <td className={styles.actionCell} onClick={(e) => e.stopPropagation()}>
                       <button

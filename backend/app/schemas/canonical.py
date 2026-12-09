@@ -603,6 +603,10 @@ class JobEvaluationSpecification(_Base):
     )
     ta_confirmation_required: StrList = Field(default_factory=list)
     candidate_analysis_instructions: StrList = Field(default_factory=list)
+    evaluation_policy: Optional[Dict[str, Any]] = Field(
+        None,
+        description="Single authoritative JD evaluation policy (categories, importance tiers, optional modules).",
+    )
 
     model_config = ConfigDict(use_enum_values=False, extra="ignore", populate_by_name=True)
 

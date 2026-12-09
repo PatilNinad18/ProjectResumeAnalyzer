@@ -13,12 +13,12 @@ if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
 # Add backend to path
-backend_dir = Path(__file__).parent.parent
-sys.path.insert(0, str(backend_dir))
+backend_dir = Path(__file__).resolve().parent
+if str(backend_dir) not in sys.path:
+    sys.path.insert(0, str(backend_dir))
 
-from app.services.extraction_pipeline import process_job_description
-from app.services.ekg import get_ekg
-
+from app.services.extraction_pipeline import process_job_description  # type: ignore[import-not-found,missing-import] # pyrefly: ignore
+from app.services.ekg import get_ekg                                 # type: ignore[import-not-found,missing-import] # pyrefly: ignore
 
 def main():
     # Read sample JD

@@ -36,7 +36,7 @@ import math
 import re
 import unicodedata
 from datetime import date
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from app.services.resume.evidence import ResumeEvidence, is_assessable
 from app.services.resume.profiler import profile_resume
@@ -177,21 +177,34 @@ _TECH_WHITELIST = {
 }
 
 
+_HONORIFICS_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Miss|Mx|Dr)\.\s*", re.IGNORECASE)
+_INSTITUTION_RE = re.compile(
+    r"\b(?:[A-Z][A-Za-z&.\-]+\s+){0,4}(?:University|College|Institute of Technology|Polytechnic)\b(?:\s+of\s+[A-Z][A-Za-z\s]+)?",
+)
+_GRAD_YEAR_RE = re.compile(r"\b(?:graduated|class of|batch|passing year)?\s*\(?((?:19|20)\d{2})\)?", re.I)
+
+
 def anonymize_resume(
     text: str,
     candidate_name: Optional[str] = None,
     email: Optional[str] = None,
     phone: Optional[str] = None,
+    mode: Literal["OFF", "STANDARD", "STRICT"] = "STANDARD",
 ) -> Tuple[str, Dict[str, str]]:
     """
     Mask personally identifiable information (PII) from resume text for blind screening.
     Preserves all technical evidence, work history dates, roles, and project accomplishments.
 
+    Modes:
+      - OFF:      returns original text untouched
+      - STANDARD: masks name, email, phone, and LinkedIn/GitHub links
+      - STRICT:   also masks honorifics and academic institution/graduation-year proxies
+
     Returns:
         (anonymized_text, redacted_entities_dict)
     """
-    if not text:
-        return "", {}
+    if not text or mode == "OFF":
+        return text or "", {}
 
     redacted: Dict[str, str] = {}
     anon_text = text
@@ -244,6 +257,23 @@ def anonymize_resume(
             pattern = re.compile(rf"\b{re.escape(name)}\b", re.IGNORECASE)
             anon_text = pattern.sub("[CANDIDATE_NAME]", anon_text)
             redacted.setdefault("name", name)
+
+    # 5. Strict Mode: mask honorifics & institutional/age proxies
+    if mode == "STRICT":
+        anon_text = _HONORIFICS_RE.sub("", anon_text)
+        lines_out = []
+        in_edu = False
+        for line in anon_text.splitlines():
+            stripped = line.strip().lower()
+            if stripped.startswith(("education", "academic", "qualifications")):
+                in_edu = True
+            elif stripped.startswith(("experience", "work history", "projects", "skills", "certifications")):
+                in_edu = False
+            if in_edu:
+                line = _INSTITUTION_RE.sub("[INSTITUTION]", line)
+                line = _GRAD_YEAR_RE.sub("[GRAD_YEAR]", line)
+            lines_out.append(line)
+        anon_text = "\n".join(lines_out)
 
     return anon_text, redacted
 
@@ -686,6 +716,186 @@ def _compute_score(
     return overall_score, match_tier, breakdown
 
 
+def _compute_weighted_policy_score(
+    all_evals: List[Dict[str, Any]],
+    candidate_years: float,
+    required_years: Optional[float],
+    policy_dict: Dict[str, Any],
+) -> Tuple[Optional[int], Optional[str], Dict[str, Any], Dict[str, Any]]:
+    """
+    Generalized category-weighted & importance-multiplied scoring engine (v2.2).
+    Computes exact normalized category shares, effective_weight_percent per requirement,
+    points_available / points_earned, and Critical/Must-Have tier caps.
+    """
+    from app.services.resume.policy import CATEGORY_LABELS, IMPORTANCE_MULTIPLIERS
+    from app.schemas.screening import EvaluationCategoryKey, ImportanceLevel, JDEvaluationPolicy
+
+    policy = JDEvaluationPolicy.model_validate(policy_dict)
+    crit_map = {item.requirement_id: item for item in policy.criteria}
+    crit_by_text = {item.text.strip(): item for item in policy.criteria}
+
+    # Tag each requirement evaluation with its category, importance, and multiplier
+    active_evals: List[Dict[str, Any]] = []
+    for ev in all_evals:
+        item = crit_by_text.get(ev["requirement"].strip())
+        if item:
+            cat_key = item.category.value
+            imp = item.importance
+        else:
+            cat_key = str(ev.get("eval_category") or (
+                EvaluationCategoryKey.TECHNICAL_SKILLS.value
+                if ev.get("category") == "must_have"
+                else EvaluationCategoryKey.OTHER_ROLE_SPECIFIC.value
+            ))
+            try:
+                imp = ImportanceLevel(ev["importance"]) if ev.get("importance") else (
+                    ImportanceLevel.CRITICAL if ev.get("critical")
+                    else ImportanceLevel.MUST_HAVE if ev.get("category") == "must_have"
+                    else ImportanceLevel.PREFERRED
+                )
+            except ValueError:
+                imp = ImportanceLevel.MUST_HAVE
+
+        mult = IMPORTANCE_MULTIPLIERS[imp]
+        ev["eval_category"] = cat_key
+        ev["importance"] = imp.value
+        ev["critical"] = (imp == ImportanceLevel.CRITICAL)
+        ev["_multiplier"] = mult
+        active_evals.append(ev)
+
+    # Group non-zero-multiplier requirements by category
+    by_cat: Dict[str, List[Dict[str, Any]]] = {}
+    for ev in active_evals:
+        if ev["_multiplier"] > 0:
+            by_cat.setdefault(ev["eval_category"], []).append(ev)
+
+    has_tenure_target = bool(required_years and math.isfinite(required_years) and required_years > 0)
+    tenure_ratio = min(1.0, max(0.0, candidate_years / required_years)) if has_tenure_target else 0.0
+
+    # Determine active categories (enabled with weight > 0 and having scorable items or tenure)
+    configured_cats = {c.category.value: c for c in policy.categories}
+    active_cat_weights: Dict[str, float] = {}
+    for cat_key, cfg in configured_cats.items():
+        if not cfg.enabled or cfg.weight_percent <= 0:
+            continue
+        has_reqs = len(by_cat.get(cat_key, [])) > 0
+        is_tenure = (cat_key == EvaluationCategoryKey.RELEVANT_EXPERIENCE.value and has_tenure_target)
+        if has_reqs or is_tenure:
+            active_cat_weights[cat_key] = float(cfg.weight_percent)
+
+    w_total = sum(active_cat_weights.values())
+    if w_total <= 0.0:
+        breakdown = {
+            "must_have_subscore": 0.0,
+            "preferred_subscore": 0.0,
+            "tenure_subscore": 0.0,
+            "active_weight_total": 0.0,
+            "must_have_base_weight": 0.0,
+            "preferred_base_weight": 0.0,
+            "tenure_base_weight": 0.0,
+            "critical_to_verify": [],
+            "warning": NO_EVALUATION_CRITERIA,
+        }
+        return None, None, breakdown, {}
+
+    category_scores: Dict[str, Any] = {}
+    total_points = 0.0
+
+    for cat_key, raw_w in active_cat_weights.items():
+        norm_share = raw_w / w_total
+        norm_pct = round(norm_share * 100.0, 2)
+        reqs = by_cat.get(cat_key, [])
+        is_exp_cat = (cat_key == EvaluationCategoryKey.RELEVANT_EXPERIENCE.value)
+
+        # Compute subscore within category
+        mult_sum = sum(r["_multiplier"] for r in reqs)
+        if is_exp_cat and has_tenure_target:
+            # Include a tenure anchor weight (1.5) alongside any explicit experience criteria
+            tenure_weight = 1.5
+            denom = mult_sum + tenure_weight
+            weighted_sum = sum(r["_multiplier"] * r["score_weight"] for r in reqs) + tenure_weight * tenure_ratio
+            subscore = weighted_sum / denom if denom > 0 else tenure_ratio
+            for r in reqs:
+                eff_share = norm_share * (r["_multiplier"] / denom)
+                r["effective_weight_percent"] = round(eff_share * 100.0, 2)
+                r["points_available"] = round(eff_share * 100.0, 4)
+                r["points_earned"] = round(eff_share * 100.0 * r["score_weight"], 4)
+        else:
+            subscore = sum(r["_multiplier"] * r["score_weight"] for r in reqs) / mult_sum if mult_sum > 0 else 0.0
+            for r in reqs:
+                eff_share = norm_share * (r["_multiplier"] / mult_sum) if mult_sum > 0 else 0.0
+                r["effective_weight_percent"] = round(eff_share * 100.0, 2)
+                r["points_available"] = round(eff_share * 100.0, 4)
+                r["points_earned"] = round(eff_share * 100.0 * r["score_weight"], 4)
+
+        pts_avail = round(norm_share * 100.0, 4)
+        pts_earned = round(pts_avail * subscore, 4)
+        total_points += pts_earned
+
+        cfg = configured_cats[cat_key]
+        category_scores[cat_key] = {
+            "category": cat_key,
+            "label": cfg.label or CATEGORY_LABELS.get(EvaluationCategoryKey(cat_key), cat_key),
+            "configured_weight_percent": float(cfg.weight_percent),
+            "normalized_weight_percent": norm_pct,
+            "subscore": round(subscore, 4),
+            "points_available": pts_avail,
+            "points_earned": pts_earned,
+            "met_count": sum(1 for r in reqs if r["status"] == "MET"),
+            "partial_count": sum(1 for r in reqs if r["status"] == "PARTIALLY_MET"),
+            "not_evidenced_count": sum(1 for r in reqs if r["status"] == "NOT_EVIDENCED"),
+        }
+
+    # Zero out excluded (NOT_IMPORTANT or deactivated category) items cleanly
+    for ev in active_evals:
+        ev.pop("_multiplier", None)
+        if "effective_weight_percent" not in ev or ev.get("importance") == ImportanceLevel.NOT_IMPORTANT.value:
+            ev["effective_weight_percent"] = 0.0
+            ev["points_available"] = 0.0
+            ev["points_earned"] = 0.0
+
+    overall_score = round(total_points)
+
+    # Guardrails
+    critical_to_verify = [
+        e["requirement"] for e in active_evals
+        if e.get("importance") == ImportanceLevel.CRITICAL.value and e["status"] != "MET"
+    ]
+    has_unevidenced_must = any(
+        e.get("importance") in (ImportanceLevel.CRITICAL.value, ImportanceLevel.MUST_HAVE.value)
+        and e["status"] == "NOT_EVIDENCED"
+        for e in active_evals
+    )
+    if overall_score >= STRONG_MATCH_THRESHOLD and not has_unevidenced_must and not critical_to_verify:
+        match_tier = "STRONG_MATCH"
+    elif overall_score >= POTENTIAL_MATCH_THRESHOLD:
+        match_tier = "POTENTIAL_MATCH"
+    else:
+        match_tier = "NOT_A_FIT"
+
+    must_evals = [e for e in active_evals if e.get("importance") in (ImportanceLevel.CRITICAL.value, ImportanceLevel.MUST_HAVE.value)]
+    pref_evals = [e for e in active_evals if e.get("importance") not in (ImportanceLevel.CRITICAL.value, ImportanceLevel.MUST_HAVE.value, ImportanceLevel.NOT_IMPORTANT.value)]
+    s_must = (sum(e["score_weight"] for e in must_evals) / len(must_evals)) if must_evals else 0.0
+    s_pref = (sum(e["score_weight"] for e in pref_evals) / len(pref_evals)) if pref_evals else 0.0
+
+    exp_cat = category_scores.get(EvaluationCategoryKey.RELEVANT_EXPERIENCE.value)
+    tech_cat = category_scores.get(EvaluationCategoryKey.TECHNICAL_SKILLS.value)
+    breakdown = {
+        "must_have_subscore": round(s_must, 4),
+        "preferred_subscore": round(s_pref, 4),
+        "tenure_subscore": round(tenure_ratio, 4),
+        "active_weight_total": round(w_total / 100.0, 4),
+        "must_have_base_weight": round((tech_cat["normalized_weight_percent"] / 100.0), 4) if tech_cat else 0.70,
+        "preferred_base_weight": 0.20,
+        "tenure_base_weight": round((exp_cat["normalized_weight_percent"] / 100.0), 4) if exp_cat else 0.0,
+        "critical_to_verify": critical_to_verify,
+        "category_scores": category_scores,
+        "experience_points": exp_cat["points_earned"] if exp_cat else None,
+        "experience_years_required": required_years if has_tenure_target else None,
+    }
+    return overall_score, match_tier, breakdown, category_scores
+
+
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
@@ -709,17 +919,39 @@ def evaluate_candidate(
     Returns a dict with keys matching CandidateEvaluation fields plus provenance metadata:
         overall_score, match_tier, must_haves_summary, preferred_summary,
         detailed_evaluations, validation_checkpoints, timeline_observations,
-        tailored_interview_questions, score_breakdown,
+        review_signals, tailored_interview_questions, score_breakdown,
+        category_scores, policy_snapshot, blind_evaluated,
         quote_verification_pass, injection_warning, provenance
     """
+    from app.services.resume.policy import load_policy_from_spec
+
+    policy = load_policy_from_spec(spec_canonical_json)
+    blind_mode: Literal["OFF", "STANDARD", "STRICT"] = "STANDARD" if blind_screening else "OFF"
+    use_nlp_ekg = False
+    enable_comm = False
+    enable_ai = False
+    enable_anomalies = True
+
+    if policy:
+        opt = policy.optional_modules
+        if not blind_screening:
+            blind_mode = opt.blind_screening_mode
+        use_nlp_ekg = opt.nlp_semantic_matching
+        enable_comm = opt.communication_assessment
+        enable_ai = opt.ai_proficiency_assessment
+        enable_anomalies = opt.anomaly_detection
+
+    is_blind = blind_mode != "OFF"
+
     # --- Blind screening anonymization ---
     eval_text = resume_text
-    if blind_screening:
+    if is_blind:
         eval_text, _ = anonymize_resume(
             resume_text,
             candidate_name=parsed_profile.get("candidate_name") if parsed_profile else None,
             email=parsed_profile.get("email") if parsed_profile else None,
             phone=parsed_profile.get("phone") if parsed_profile else None,
+            mode=blind_mode,
         )
 
     # --- Prompt injection scan (security check on untrusted input) ---
@@ -728,7 +960,11 @@ def evaluate_candidate(
         logger.warning("The extracted resume text contains a possible instruction directed at a screening system.")
 
     must_have_reqs, preferred_reqs, min_years = _extract_requirements_from_spec(spec_canonical_json)
-    evidence = ResumeEvidence(eval_text, profile_resume(eval_text) if blind_screening else parsed_profile)
+    evidence = ResumeEvidence(
+        eval_text,
+        profile_resume(eval_text) if is_blind else parsed_profile,
+        use_nlp_ekg=use_nlp_ekg,
+    )
     original_text = " ".join(resume_text.split())
     critical_requirements = {item["text"] for item in screening_criteria(spec_canonical_json) if item["critical"]}
     guidance_by_requirement = {
@@ -740,7 +976,7 @@ def evaluate_candidate(
 
     any_quote_failed = False
 
-    def assess(requirement: str, category: str) -> dict[str, Any]:
+    def assess(requirement: str, category: str, *, eval_cat: Optional[str] = None, imp: Optional[str] = None) -> dict[str, Any]:
         nonlocal any_quote_failed
         status, quotes, reasoning = evidence.assess(requirement, guidance_by_requirement.get(requirement, []))
         verified = all(" ".join(quote.split()) in original_text for quote in quotes) and bool(quotes)
@@ -748,7 +984,7 @@ def evaluate_candidate(
         if quote_verified is False:
             any_quote_failed = True
             status, quotes, reasoning = "NOT_EVIDENCED", [], "A supporting excerpt could not be verified in the original resume."
-        return {
+        out: dict[str, Any] = {
             "requirement": requirement,
             "category": category,
             "status": status,
@@ -759,9 +995,38 @@ def evaluate_candidate(
             "critical": category == "must_have" and requirement in critical_requirements,
             "reasoning": reasoning,
         }
+        if eval_cat:
+            out["eval_category"] = eval_cat
+        if imp:
+            out["importance"] = imp
+        return out
 
     must_evals = [assess(req, "must_have") for req in must_have_reqs]
     pref_evals = [assess(req, "preferred") for req in preferred_reqs]
+
+    # Include any policy-defined criteria not yet covered (e.g., communication/domain items)
+    if policy:
+        existing_texts = {e["requirement"].strip() for e in must_evals + pref_evals}
+        for item in policy.criteria:
+            if item.text.strip() in existing_texts:
+                continue
+            bucket = "must_have" if item.importance.value in ("CRITICAL", "MUST_HAVE") else "preferred"
+            target_list = must_evals if bucket == "must_have" else pref_evals
+            target_list.append(assess(
+                item.text, bucket, eval_cat=item.category.value, imp=item.importance.value,
+            ))
+
+        # Optional modules: Communication & AI Proficiency (only appended if category has no explicit criteria)
+        from app.services.resume.capabilities import assess_ai_proficiency, assess_communication
+        active_crit_cats = {c.category.value for c in policy.criteria if c.importance.value != "NOT_IMPORTANT"}
+        if enable_comm and "communication" not in active_crit_cats:
+            comm_cfg = next((c for c in policy.categories if c.category.value == "communication" and c.enabled and c.weight_percent > 0), None)
+            if comm_cfg:
+                pref_evals.append(assess_communication(eval_text, original_text))
+        if enable_ai and "ai_proficiency" not in active_crit_cats:
+            ai_cfg = next((c for c in policy.categories if c.category.value == "ai_proficiency" and c.enabled and c.weight_percent > 0), None)
+            if ai_cfg:
+                pref_evals.append(assess_ai_proficiency(eval_text, original_text))
 
     return build_screening_result(
         parsed_profile, must_evals, pref_evals, min_years,
@@ -772,7 +1037,11 @@ def evaluate_candidate(
             "evaluator_engine": EVALUATOR_ENGINE, "model_name": None, "model_version": None,
             "prompt_version": PROMPT_VERSION, "temperature": TEMPERATURE, "seed": SEED,
         },
-        injection_match=injection_match, quote_verification_pass=not any_quote_failed,
+        injection_match=injection_match,
+        quote_verification_pass=not any_quote_failed,
+        policy=policy.model_dump(mode="json") if policy else None,
+        resume_text=resume_text if enable_anomalies else None,
+        blind_evaluated=is_blind,
     )
 
 
@@ -780,26 +1049,57 @@ def build_screening_result(
     parsed_profile: dict[str, Any], must_evals: list[dict[str, Any]], pref_evals: list[dict[str, Any]],
     min_years: float | None, tenure_evidence: list[str], *, provenance: dict[str, Any],
     injection_match: str | None = None, quote_verification_pass: bool = True,
+    policy: dict[str, Any] | None = None,
+    resume_text: str | None = None,
+    extra_review_signals: list[dict[str, Any]] | None = None,
+    blind_evaluated: bool = False,
 ) -> dict[str, Any]:
-    """Apply the scoring policy to verified requirement grades."""
+    """Apply the scoring policy (configured JD policy or legacy 70/20/10) to verified requirement grades."""
     candidate_years = parsed_profile.get("total_experience_years") or 0.0
-    tenure_score, tenure_base_weight = _score_tenure(candidate_years, min_years)
+    category_scores: Dict[str, Any] = {}
+    policy_snapshot: Optional[Dict[str, Any]] = None
 
-    # --- Composite score ---
-    overall_score, match_tier, score_breakdown = _compute_score(
-        must_evals, pref_evals, tenure_score, tenure_base_weight
-    )
-    if tenure_base_weight:
-        score_breakdown["tenure_evidence"] = tenure_evidence
-        score_breakdown["experience_years_required"] = min_years
-    if active_weight := score_breakdown["active_weight_total"]:
-        score_breakdown["experience_points"] = round(100 * tenure_base_weight * tenure_score / active_weight, 4)
-        for evaluations, key in ((must_evals, "must_have_base_weight"), (pref_evals, "preferred_base_weight")):
-            if evaluations:
-                per_requirement = 100 * score_breakdown[key] / active_weight / len(evaluations)
-                for evaluation in evaluations:
-                    evaluation["points_available"] = round(per_requirement, 4)
-                    evaluation["points_earned"] = round(per_requirement * evaluation["score_weight"], 4)
+    if policy is not None:
+        from app.services.resume.policy import compute_effective_weights
+        from app.schemas.screening import JDEvaluationPolicy
+        validated_policy, _ = compute_effective_weights(
+            JDEvaluationPolicy.model_validate(policy), min_years=min_years or 0.0,
+        )
+        policy_snapshot = validated_policy.model_dump(mode="json")
+
+        all_evals = must_evals + pref_evals
+        overall_score, match_tier, score_breakdown, category_scores = _compute_weighted_policy_score(
+            all_evals, candidate_years, min_years, policy_snapshot,
+        )
+        if score_breakdown.get("tenure_base_weight"):
+            score_breakdown["tenure_evidence"] = tenure_evidence
+        # Split into must_evals / pref_evals based strictly on configured importance when present
+        must_evals = [
+            e for e in all_evals
+            if (e["importance"] in ("CRITICAL", "MUST_HAVE") if e.get("importance") else e.get("category") == "must_have")
+        ]
+        pref_evals = [
+            e for e in all_evals
+            if e not in must_evals and e.get("importance") != "NOT_IMPORTANT"
+        ]
+    else:
+        tenure_score, tenure_base_weight = _score_tenure(candidate_years, min_years)
+        # --- Composite score (legacy 70/20/10 default) ---
+        overall_score, match_tier, score_breakdown = _compute_score(
+            must_evals, pref_evals, tenure_score, tenure_base_weight
+        )
+        if tenure_base_weight:
+            score_breakdown["tenure_evidence"] = tenure_evidence
+            score_breakdown["experience_years_required"] = min_years
+        if active_weight := score_breakdown["active_weight_total"]:
+            score_breakdown["experience_points"] = round(100 * tenure_base_weight * tenure_score / active_weight, 4)
+            for evaluations, key in ((must_evals, "must_have_base_weight"), (pref_evals, "preferred_base_weight")):
+                if evaluations:
+                    per_requirement = 100 * score_breakdown[key] / active_weight / len(evaluations)
+                    for evaluation in evaluations:
+                        evaluation["points_available"] = round(per_requirement, 4)
+                        evaluation["points_earned"] = round(per_requirement * evaluation["score_weight"], 4)
+                        evaluation["effective_weight_percent"] = round(per_requirement, 2)
 
     # --- Summaries ---
     def _summarize(evals: List[Dict]) -> Dict[str, int]:
@@ -818,6 +1118,8 @@ def build_screening_result(
     interview_questions: List[str] = []
 
     for e in must_evals:
+        if e.get("importance") == "NOT_IMPORTANT":
+            continue
         if e["status"] in ("NOT_EVIDENCED", "PARTIALLY_MET"):
             question = _generate_interview_question(e["requirement"], e["status"], e["evidence_quote"])
             validation_checkpoints.append({
@@ -828,20 +1130,34 @@ def build_screening_result(
             interview_questions.append(question)
 
     for e in pref_evals:
+        if e.get("importance") == "NOT_IMPORTANT":
+            continue
         if e["status"] == "NOT_EVIDENCED" and len(interview_questions) < 7:
             question = _generate_interview_question(e["requirement"], e["status"], e["evidence_quote"])
             interview_questions.append(question)
 
     interview_questions = interview_questions[:5]
 
-    # --- Timeline observations (neutral, not penalties) ---
+    # --- Timeline observations & non-scoring Review Signals ---
     timeline_observations = _build_timeline_observations(parsed_profile)
+    review_signals: List[Dict[str, Any]] = list(extra_review_signals or [])
 
-    # Injection warning appended as observation (not a scoring penalty)
+    if resume_text:
+        from app.services.resume.anomalies import detect_resume_anomalies
+        anomaly_enabled = True if policy_snapshot is None else policy_snapshot.get("optional_modules", {}).get("anomaly_detection", True)
+        if anomaly_enabled:
+            review_signals.extend(detect_resume_anomalies(resume_text, parsed_profile))
+
+    # Injection warning appended as observation & review signal (never a scoring penalty)
     if injection_match:
-        timeline_observations.insert(0,
-            "The extracted text contains a possible instruction directed at a screening system. Review the source document."
-        )
+        msg = "The extracted text contains a possible instruction directed at a screening system. Review the source document."
+        timeline_observations.insert(0, msg)
+        review_signals.insert(0, {
+            "type": "prompt_injection",
+            "severity": "warning",
+            "message": msg,
+            "details": {"matched_pattern": injection_match},
+        })
 
     return {
         "overall_score":               overall_score,
@@ -851,8 +1167,12 @@ def build_screening_result(
         "detailed_evaluations":        must_evals + pref_evals,
         "validation_checkpoints":      validation_checkpoints,
         "timeline_observations":       timeline_observations,
+        "review_signals":              review_signals,
         "tailored_interview_questions": interview_questions,
         "score_breakdown":             score_breakdown,
+        "category_scores":             category_scores,
+        "policy_snapshot":             policy_snapshot,
+        "blind_evaluated":             blind_evaluated,
         "quote_verification_pass":     quote_verification_pass,
         "injection_warning":           injection_match,
         "provenance":                  provenance,

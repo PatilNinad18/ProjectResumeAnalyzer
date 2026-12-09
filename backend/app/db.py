@@ -102,6 +102,14 @@ def _migrate_sqlite() -> None:
                     conn.execute(text("ALTER TABLE candidate_evaluations ADD COLUMN overridden_by VARCHAR(255)"))
                 if "overridden_at" not in eval_cols:
                     conn.execute(text(f"ALTER TABLE candidate_evaluations ADD COLUMN overridden_at {timestamp_type}"))
+                if "policy_snapshot_json" not in eval_cols:
+                    conn.execute(text("ALTER TABLE candidate_evaluations ADD COLUMN policy_snapshot_json JSON"))
+                if "category_scores_json" not in eval_cols:
+                    conn.execute(text("ALTER TABLE candidate_evaluations ADD COLUMN category_scores_json JSON"))
+                if "review_signals_json" not in eval_cols:
+                    conn.execute(text("ALTER TABLE candidate_evaluations ADD COLUMN review_signals_json JSON"))
+                if "blind_evaluated" not in eval_cols:
+                    conn.execute(text(f"ALTER TABLE candidate_evaluations ADD COLUMN blind_evaluated BOOLEAN DEFAULT {default_false}"))
     except Exception as exc:
         # Ignore or log migration failure (e.g. non-SQLite or already exists)
         pass

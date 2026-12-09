@@ -249,6 +249,16 @@ class CandidateEvaluation(Base):
     # }
     score_breakdown = Column(JSON, nullable=True)
 
+    # --- v2.2 JD-Specific Policy & Safeguards ---
+    # Frozen snapshot of the exact JDEvaluationPolicy active when this evaluation ran.
+    policy_snapshot_json = Column(JSON, nullable=True)
+    # Category-level breakdown (subscore, normalized weight, points earned/available).
+    category_scores_json = Column(JSON, nullable=True)
+    # Non-scoring diagnostic signals (hidden text, prompt injection, similarity, timeline anomalies).
+    review_signals_json  = Column(JSON, nullable=True)
+    # Whether candidate PII was masked during evaluation.
+    blind_evaluated      = Column(Boolean, nullable=False, default=False)
+
     # --- Recruiter override (human-in-the-loop) ---
     # Recruiters may override tier/score with a mandatory reason. Tool provides
     # advisory recommendations only; nothing is ever auto-rejected.

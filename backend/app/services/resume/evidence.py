@@ -51,9 +51,9 @@ _STOP = frozenset("""
     practical proven equivalent qualifications qualification plus someone who will work working
 """.split())
 _APPLIED = re.compile(
-    r"\b(?:architected|automated|built|configured|created|deployed|designed|developed|engineered|"
-    r"delivered|implemented|improved|integrated|led|maintained|managed|migrated|"
-    r"monitored|operated|optimized|owned|performed|processed|reconciled|reduced|"
+    r"\b(?:architected|authored|automated|built|communicated|configured|coordinated|created|deployed|designed|developed|documented|engineered|"
+    r"delivered|facilitated|implemented|improved|integrated|led|maintained|managed|mentored|migrated|"
+    r"monitored|operated|optimized|owned|performed|presented|processed|published|reconciled|reduced|"
     r"indexed|orchestrated|packaged|partitioned|programmed|refactored|shipped|tested|trained|used|worked|wrote)\b",
     re.IGNORECASE,
 )
@@ -120,7 +120,41 @@ def _term_pattern(term: str) -> re.Pattern:
     return re.compile(rf"(?<![\w+#])(?:{alternatives}){suffix}(?![\w+#])", re.I)
 
 
-def _criterion_groups(requirement: str) -> list[set[str]]:
+_CANONICAL_EQUIVALENTS: dict[str, tuple[str, ...]] = {
+    "python": ("fastapi", "django", "flask", "pandas", "numpy"),
+    "container orchestration": ("kubernetes", "k8s", "docker swarm", "ecs"),
+    "cloud": ("aws", "gcp", "azure"),
+    "sql": ("postgresql", "mysql", "mariadb", "sqlite", "sql server"),
+    "nosql": ("mongodb", "dynamodb", "cassandra", "redis"),
+    "message queue": ("kafka", "rabbitmq", "celery", "sqs"),
+    "ci/cd": ("github actions", "gitlab ci", "jenkins", "circleci"),
+}
+
+
+@lru_cache(maxsize=64)
+def _ekg_related_aliases(term: str) -> tuple[str, ...]:
+    """Use the existing Enterprise Knowledge Graph (EKG) to normalize skill aliases safely."""
+    found: list[str] = []
+    try:
+        from app.services.ekg import get_ekg
+        ekg = get_ekg()
+        for entity_id, conf in ekg.match_entities(term):
+            if conf < 0.85:
+                continue
+            info = ekg.get_entity_info(entity_id) or {}
+            name = str(info.get("name") or "").strip().lower()
+            if name and name != term.lower() and name not in {"c", "r", "go"}:
+                found.append(name)
+            for alias in info.get("aliases") or []:
+                a = str(alias).strip().lower()
+                if a and a != term.lower() and len(a) > 1 and a not in {"c", "r", "go"}:
+                    found.append(a)
+    except Exception:
+        pass
+    return tuple(dict.fromkeys(found))
+
+
+def _criterion_groups(requirement: str, *, use_nlp_ekg: bool = False) -> list[set[str]]:
     matches = [
         match for match in _TECHNOLOGIES.finditer(requirement)
         if match.group() not in {"c", "r", "go"} or requirement.strip() == match.group()
@@ -142,6 +176,20 @@ def _criterion_groups(requirement: str) -> list[set[str]]:
                 list_start = len(groups)
             groups.append({term})
         previous_end = match.end()
+
+    if use_nlp_ekg:
+        allows_equiv = bool(re.search(r"\bor\s+(?:similar|equivalent|an? equivalent)\b", requirement, re.I))
+        expanded: list[set[str]] = []
+        for group in groups:
+            g = set(group)
+            for term in list(group):
+                for alias in _ekg_related_aliases(term):
+                    g.add(_canonical_term(alias))
+                if allows_equiv and term in _CANONICAL_EQUIVALENTS:
+                    for eq in _CANONICAL_EQUIVALENTS[term]:
+                        g.add(_canonical_term(eq))
+            expanded.append(g)
+        return expanded
     return groups
 
 
@@ -154,10 +202,11 @@ def is_assessable(requirement: str) -> bool:
 
 
 class ResumeEvidence:
-    def __init__(self, resume_text: str, profile: dict[str, Any]):
+    def __init__(self, resume_text: str, profile: dict[str, Any], *, use_nlp_ekg: bool = False):
         self.source = " ".join(resume_text.split())
         self.passages = self._passages(resume_text)
         self.work_history = profile.get("work_history") or []
+        self.use_nlp_ekg = use_nlp_ekg
 
     @staticmethod
     def _passages(text: str) -> list[tuple[str, str]]:
@@ -274,7 +323,7 @@ class ResumeEvidence:
 
         credential = bool(_CERTIFICATION.search(requirement))
         subject = _CERTIFICATION.sub("", requirement) if credential else requirement
-        groups = _criterion_groups(subject)
+        groups = _criterion_groups(subject, use_nlp_ekg=self.use_nlp_ekg)
         if credential:
             # A provider alone cannot establish a named certification.
             groups = [{term} for term in _generic_terms(subject)]

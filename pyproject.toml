@@ -1,5 +1,6 @@
 [tool.pyrefly]
-search-paths = ["backend"]
+search-path = ["backend"]
+search_path = ["backend"]
 
 [tool.pyright]
 extraPaths = ["backend"]

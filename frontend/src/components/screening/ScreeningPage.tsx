@@ -4,6 +4,7 @@ import ResumeUploadZone from "./ResumeUploadZone";
 import CandidateLeaderboard from "./CandidateLeaderboard";
 import CandidateDetailDrawer from "./CandidateDetailDrawer";
 import BatchScreening from "./BatchScreening";
+import EvaluationPolicyEditor from "./EvaluationPolicyEditor";
 import { useCandidateScreening, type SortKey, type TierFilter } from "@/hooks/useCandidateScreening";
 import { listJDs, type SavedJD } from "@/lib/api";
 import type { ScreeningCriterion } from "@/lib/screening_api";
@@ -138,7 +139,9 @@ function JobScreening({ job, leaderboardRevision, onPolicySaved }: {
   useEffect(() => {
     setJdId(job.jd_id);
     void refreshLeaderboard();
-  }, [job.jd_id, job.spec_version_id, leaderboardRevision, refreshLeaderboard, setJdId]);
+  }, [job.jd_id, job.spec_version_id, leaderboardRevision, screening.blindMode, refreshLeaderboard, setJdId]);
+
+  const policyPendingApproval = screeningSpec?.policy_status === "SUGGESTED";
 
   return (
     <section className={styles.jobScreening} aria-labelledby="screening-job-title">
@@ -168,11 +171,28 @@ function JobScreening({ job, leaderboardRevision, onPolicySaved }: {
         </div>
       )}
 
-      {screeningSpec?.spec_finalized && screeningSpec.criteria.length > 0 && (
-        <CriticalRequirements key={screeningSpec.spec_version_id} criteria={screeningSpec.criteria} onSave={async (criticalIds) => {
-          await screening.handlePolicyChange(criticalIds);
-          onPolicySaved();
-        }} />
+      {screeningSpec?.spec_finalized && screening.policyResponse ? (
+        <EvaluationPolicyEditor
+          key={`${screening.policyResponse.spec_version_id}-${screening.policyResponse.policy.policy_version}-${screening.policyResponse.policy.status}`}
+          policy={screening.policyResponse.policy}
+          policyIsExplicit={screening.policyResponse.policy_is_explicit}
+          hasTenureTarget={screening.policyResponse.has_tenure_target}
+          onSuggestPolicy={screening.handleSuggestPolicy}
+          onApprovePolicy={async (updatedPolicy) => {
+            const critIds = updatedPolicy.criteria
+              .filter((c) => c.importance === "CRITICAL")
+              .map((c) => c.requirement_id);
+            await screening.handlePolicyChange(critIds, updatedPolicy);
+            onPolicySaved();
+          }}
+        />
+      ) : (
+        screeningSpec?.spec_finalized && screeningSpec.criteria.length > 0 && (
+          <CriticalRequirements key={screeningSpec.spec_version_id} criteria={screeningSpec.criteria} onSave={async (criticalIds) => {
+            await screening.handlePolicyChange(criticalIds);
+            onPolicySaved();
+          }} />
+        )
       )}
 
       {/* Upload zone */}
@@ -181,7 +201,7 @@ function JobScreening({ job, leaderboardRevision, onPolicySaved }: {
         isScreening={screening.isScreening}
         uploadResult={screening.uploadResult}
         hasResumes={screening.totalCandidates > 0}
-        specFinalized={screeningSpec?.spec_finalized === true}
+        specFinalized={screeningSpec?.spec_finalized === true && !policyPendingApproval}
         specificationVersion={screeningSpec?.specification_version ?? null}
         onUpload={screening.handleUpload}
         onScreenAll={screening.handleScreenAll}
@@ -194,6 +214,8 @@ function JobScreening({ job, leaderboardRevision, onPolicySaved }: {
           totalCandidates={screening.totalCandidates}
           sortKey={screening.sortKey}
           tierFilter={screening.tierFilter}
+          blindMode={screening.blindMode}
+          onToggleBlindMode={screening.setBlindMode}
           onSortChange={(k) => screening.setSortKey(k as SortKey)}
           onTierFilterChange={(f) => screening.setTierFilter(f as TierFilter)}
           onSelectCandidate={screening.openCandidateDetail}
@@ -206,10 +228,11 @@ function JobScreening({ job, leaderboardRevision, onPolicySaved }: {
         isOpen={screening.isDrawerOpen}
         isLoading={screening.isLoadingDetail}
         candidate={screening.selectedCandidate}
+        blindMode={screening.blindMode}
         onClose={screening.closeDrawer}
         onOpenRun={screening.openCandidateDetail}
         onOverride={screening.handleOverride}
-        onRerun={screeningSpec?.spec_finalized ? screening.handleScreenCandidate : undefined}
+        onRerun={screeningSpec?.spec_finalized && !policyPendingApproval ? screening.handleScreenCandidate : undefined}
       />
     </section>
   );

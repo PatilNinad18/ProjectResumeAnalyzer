@@ -41,17 +41,21 @@ from app.schemas.screening import (
     BatchResumeUploadResponse,
     CandidateEvaluationResponse,
     CandidateProfile,
+    CategoryScoreBreakdown,
     EvaluatorProvenance,
+    JDEvaluationPolicy,
     ParseQualityCheck,
     RecruiterOverrideRequest,
     RecruiterOverrideResponse,
     RequirementEvaluation,
     RequirementSummary,
     ResumeUploadResponse,
+    ReviewSignal,
     ScoreBreakdown,
     ScreeningLeaderboardItem,
     ScreeningLeaderboardResponse,
     ScreeningOverrideEvent,
+    ScreeningPolicyResponse,
     ScreeningPolicyUpdate,
     ScreeningRun,
     ScreeningStatus,
@@ -62,11 +66,12 @@ from app.schemas.screening import (
 from app.schemas.canonical import JobEvaluationSpecification
 from app.schemas.enrichment import TAEnrichmentReport
 from app.schemas.master_context import JDMasterContext
-from app.services.document_parser import DocumentParseError, SUPPORTED_EXTENSIONS, parse_document
+from app.services.document_parser import DocumentParseError, SUPPORTED_EXTENSIONS, detect_hidden_text, parse_document
 from app.services.markdown_renderer import render_markdown
 from app.services.projection.canonical_projector import _flatten_requirements
-from app.services.resume.evaluator import NO_EVALUATION_CRITERIA, check_parse_quality, screening_criteria
+from app.services.resume.evaluator import NO_EVALUATION_CRITERIA, _extract_requirements_from_spec, check_parse_quality, screening_criteria
 from app.services.resume.ollama_screening import EVALUATOR_ENGINE, PROMPT_VERSION, SEED, configured_model
+from app.services.resume.policy import compute_effective_weights, load_policy_from_spec, suggest_jd_policy, sync_legacy_critical_ids
 from app.services.resume.profiler import compute_file_hash, resume_parse_issue
 from app.services.resume.storage import RESUME_STORAGE_DIR, ResumeInUseError, remove_candidate_data
 from app.services.specification_versions import lock_specification_revision, specification_checksum, specifications_for_jd
@@ -157,21 +162,27 @@ def _status_and_review_reason(evaluation: Optional[CandidateEvaluation], resume:
 
 
 def _build_leaderboard_item(
-    resume: CandidateResume, spec: Optional[JobSpecificationVersion], digest: Optional[str],
+    resume: CandidateResume, spec: Optional[JobSpecificationVersion], digest: Optional[str], *, blind: bool = False,
 ) -> ScreeningLeaderboardItem:
     latest_eval = _get_latest_eval(resume)
     status, reason = _status_and_review_reason(latest_eval, resume)
     outdated = bool(latest_eval and _is_outdated(latest_eval, spec, digest))
     scored = latest_eval if status == ScreeningStatus.COMPLETED and not outdated else None
     mh_summary = (scored.must_haves_summary or {}) if scored else {}
+    cat_summary = {
+        k: round(float(v.get("subscore", 0.0)) * 100.0, 1)
+        for k, v in (scored.category_scores_json or {}).items()
+        if isinstance(v, dict)
+    } if scored else {}
+    review_sig_count = len(scored.review_signals_json or []) if scored else 0
     return ScreeningLeaderboardItem(
         rank=None,
         candidate_resume_id=resume.id,
         evaluation_id=latest_eval.id if latest_eval else None,
         has_override=bool(scored and scored.recruiter_override_tier),
-        filename=resume.filename,
-        candidate_name=resume.candidate_name,
-        email=resume.email,
+        filename="[Masked]" if blind else resume.filename,
+        candidate_name=f"Candidate {resume.id[:8]}" if blind else resume.candidate_name,
+        email=None if blind else resume.email,
         total_experience_years=resume.total_experience_years,
         overall_score=(scored.recruiter_override_score if scored.recruiter_override_score is not None else scored.overall_score) if scored else None,
         match_tier=scored.match_tier if scored else None,
@@ -185,12 +196,15 @@ def _build_leaderboard_item(
         review_reason=reason,
         spec_outdated=outdated,
         parse_failed=status == ScreeningStatus.PARSE_FAILED,
+        category_scores_summary=cat_summary,
+        review_signals_count=review_sig_count,
         created_at=resume.created_at,
     )
 
 
 def _build_evaluation_response(
     db: Session, resume: CandidateResume, evaluation: Optional[CandidateEvaluation], spec: Optional[JobSpecificationVersion],
+    *, blind: bool = False,
 ) -> CandidateEvaluationResponse:
     latest_eval = evaluation
     status, reason = _status_and_review_reason(latest_eval, resume)
@@ -218,12 +232,12 @@ def _build_evaluation_response(
     ]
     profile = resume.parsed_profile_json or {}
     candidate_profile = CandidateProfile(
-        candidate_name=resume.candidate_name or profile.get("candidate_name"),
-        email=resume.email or profile.get("email"),
-        phone=resume.phone or profile.get("phone"),
+        candidate_name=f"Candidate {resume.id[:8]}" if blind else (resume.candidate_name or profile.get("candidate_name")),
+        email=None if blind else (resume.email or profile.get("email")),
+        phone=None if blind else (resume.phone or profile.get("phone")),
         total_experience_years=resume.total_experience_years,
         skills=profile.get("skills", []),
-        companies=profile.get("companies", []),
+        companies=[] if blind else profile.get("companies", []),
         current_or_last_title=profile.get("current_or_last_title"),
     )
 
@@ -237,6 +251,13 @@ def _build_evaluation_response(
     ) if latest_eval and latest_eval.spec_checksum else None
 
     if not latest_eval or status != ScreeningStatus.COMPLETED:
+        raw_sigs = list((latest_eval.review_signals_json if latest_eval else None) or (resume.parse_quality_check or {}).get("hidden_text_signals") or [])
+        non_completed_sigs = []
+        for sig in raw_sigs:
+            try:
+                non_completed_sigs.append(ReviewSignal(**sig))
+            except Exception:
+                pass
         return CandidateEvaluationResponse(
             candidate_resume_id=resume.id,
             job_description_id=resume.job_description_id,
@@ -251,6 +272,7 @@ def _build_evaluation_response(
             has_resume_profile=bool(resume.screening_profile_json),
             runs=runs,
             override_history=history,
+            review_signals=non_completed_sigs,
             overall_score=None,
             match_tier=None,
             candidate_profile=candidate_profile,
@@ -282,6 +304,24 @@ def _build_evaluation_response(
     mh = latest_eval.must_haves_summary or {}
     pf = latest_eval.preferred_summary or {}
     sb = latest_eval.score_breakdown or {}
+    cat_scores = {}
+    for k, v in (latest_eval.category_scores_json or {}).items():
+        try:
+            cat_scores[k] = CategoryScoreBreakdown(**v)
+        except Exception:
+            pass
+    rev_signals = []
+    for sig in (latest_eval.review_signals_json or []):
+        try:
+            rev_signals.append(ReviewSignal(**sig))
+        except Exception:
+            pass
+    pol_snap = None
+    if latest_eval.policy_snapshot_json:
+        try:
+            pol_snap = JDEvaluationPolicy.model_validate(latest_eval.policy_snapshot_json)
+        except Exception:
+            pass
 
     return CandidateEvaluationResponse(
         candidate_resume_id=resume.id,
@@ -310,7 +350,11 @@ def _build_evaluation_response(
             note for note in (latest_eval.timeline_observations or [])
             if not note.lower().startswith(("career pause", "employment gap", "career gap"))
         ],
+        review_signals=rev_signals,
         tailored_interview_questions=latest_eval.tailored_interview_questions or [],
+        policy_snapshot=pol_snap,
+        category_scores=cat_scores,
+        blind_evaluated=bool(latest_eval.blind_evaluated),
         recruiter_override_tier=latest_eval.recruiter_override_tier,
         recruiter_override_score=latest_eval.recruiter_override_score,
         override_reason=latest_eval.override_reason,
@@ -383,13 +427,14 @@ async def upload_resumes(
         resume_id = gen_uuid()
         safe_name = f"{resume_id}_{filename}"
         file_path  = RESUME_STORAGE_DIR / safe_name
-        # Run parse quality gate immediately on upload for fast user feedback
+        # Run parse quality gate & hidden-text security check immediately on upload
         try:
             parsed_text = parse_document(filename, content)
             quality = check_parse_quality(parsed_text)
             quality["failure_reason"] = resume_parse_issue(parsed_text)
             quality["passed"] = quality["failure_reason"] is None
             quality["status"] = "QUEUED" if quality["passed"] else "NEEDS_REVIEW"
+            quality["hidden_text_signals"] = detect_hidden_text(filename, content, parsed_text)
         except DocumentParseError:
             parsed_text = ""
             quality = {
@@ -399,6 +444,7 @@ async def upload_resumes(
                 "alpha_ratio": 0.0,
                 "failure_reason": "No readable text was extracted. Upload a text-searchable copy.",
                 "status": "PARSE_FAILED",
+                "hidden_text_signals": detect_hidden_text(filename, content, ""),
             }
 
         # Serialize the duplicate check and insert for this JD. Parse first so other
@@ -470,6 +516,12 @@ def _queue_evaluations(
         raise HTTPException(409, "The specification changed. Reload and screen against the current version.")
     if not spec or spec.lifecycle_status != JDLifecycleStatusEnum.FINALIZED:
         raise HTTPException(409, "Finalize the current job specification before screening resumes.")
+    configured_policy = load_policy_from_spec(spec.canonical_json)
+    if configured_policy and configured_policy.status == "SUGGESTED":
+        raise HTTPException(
+            409,
+            "A suggested evaluation policy is awaiting approval. Review and approve the policy weights before screening.",
+        )
 
     digest = specification_checksum(spec)
     model = configured_model()
@@ -521,7 +573,7 @@ def trigger_screening(jd_id: str, body: ScreeningTriggerRequest = ScreeningTrigg
 
 
 @router.get("", response_model=ScreeningLeaderboardResponse)
-def get_leaderboard(jd_id: str, db: Session = Depends(get_db)):
+def get_leaderboard(jd_id: str, blind: bool = False, db: Session = Depends(get_db)):
     _get_jd_or_404(jd_id, db)
     spec = specifications_for_jd(db, jd_id).first()
     digest = specification_checksum(spec) if spec else None
@@ -532,6 +584,7 @@ def get_leaderboard(jd_id: str, db: Session = Depends(get_db)):
         CandidateEvaluation.overall_score, CandidateEvaluation.match_tier, CandidateEvaluation.score_breakdown,
         CandidateEvaluation.recruiter_override_score, CandidateEvaluation.recruiter_override_tier,
         CandidateEvaluation.must_haves_summary, CandidateEvaluation.validation_checkpoints,
+        CandidateEvaluation.category_scores_json, CandidateEvaluation.review_signals_json,
     )
     resumes = db.query(CandidateResume).options(summaries).filter_by(
         job_description_id=jd_id,
@@ -546,58 +599,51 @@ def get_leaderboard(jd_id: str, db: Session = Depends(get_db)):
             bool(previous.parsed_text), len(previous.evaluations),
         ):
             deduped[key] = resume
-    items = [_build_leaderboard_item(resume, spec, digest) for resume in deduped.values()]
+    items = [_build_leaderboard_item(resume, spec, digest, blind=blind) for resume in deduped.values()]
     items.sort(key=lambda item: (item.overall_score is None, _tier_sort_key(item.effective_tier), -(item.overall_score or 0)))
     for rank, item in enumerate(items, start=1):
         if item.overall_score is None:
             break
         item.rank = rank
+    active_policy = load_policy_from_spec(spec.canonical_json) if spec else None
     return ScreeningLeaderboardResponse(
         job_description_id=jd_id, total_candidates=len(items), candidates=items,
         spec_version_id=spec.id if spec else None,
         specification_version=spec.specification_version if spec else None,
         spec_finalized=bool(spec and spec.lifecycle_status == JDLifecycleStatusEnum.FINALIZED),
         criteria=screening_criteria(spec.canonical_json) if spec else [],
+        policy=active_policy,
+        policy_status=active_policy.status if active_policy else "APPROVED",
     )
 
 
 @router.get("/status")
 def get_screening_status(jd_id: str, db: Session = Depends(get_db)):
-    leaderboard = get_leaderboard(jd_id, db)
+    leaderboard = get_leaderboard(jd_id, db=db)
     keys = {"candidate_resume_id", "filename", "status", "overall_score", "effective_tier", "parse_failed", "spec_outdated"}
     return {"job_description_id": jd_id, "candidates": [row.model_dump(include=keys) for row in leaderboard.candidates]}
 
 
-@router.put("/policy")
-def update_screening_policy(jd_id: str, body: ScreeningPolicyUpdate, db: Session = Depends(get_db)):
-    jd = _get_jd_or_404(jd_id, db)
-    lock_specification_revision(db, jd_id)
-    spec = specifications_for_jd(db, jd_id).first()
-    if not spec or spec.id != body.spec_version_id or spec.lifecycle_status != JDLifecycleStatusEnum.FINALIZED:
-        raise HTTPException(409, "The specification changed. Reload the current finalized specification.")
-    choices = {item["requirement_id"]: item["critical"] for item in screening_criteria(spec.canonical_json)}
-    selected = set(body.critical_requirement_ids)
-    if selected - choices.keys():
-        raise HTTPException(422, "Critical requirements must be scorable must-haves in this specification.")
-    previous = {key for key, critical in choices.items() if critical}
-    if selected == previous:
-        db.commit()
-        return {"spec_version_id": spec.id, "specification_version": spec.specification_version}
-
+def _persist_new_spec_policy_revision(
+    db: Session,
+    jd: JobDescription,
+    spec: JobSpecificationVersion,
+    payload: dict,
+    *,
+    audit_action: str,
+    audit_details: dict,
+    selected_critical_ids: set[str] | None = None,
+) -> JobSpecificationVersion:
     version = spec.specification_version + 1
-    payload = copy.deepcopy(spec.canonical_json)
     payload["metadata"] = {**(payload.get("metadata") or {}), "specification_version": version}
-    for criterion in payload.get("evidence_requirements", []):
-        if criterion.get("requirement_id") in choices:
-            criterion["critical"] = criterion["requirement_id"] in selected
     canonical = JobEvaluationSpecification.model_validate(payload)
     master = JDMasterContext.model_validate(spec.master_context_json) if spec.master_context_json else None
-    if master:
+    if master and selected_critical_ids is not None:
         for requirement in _flatten_requirements(master.requirements):
-            requirement.is_critical = requirement.id in selected
+            requirement.is_critical = requirement.id in selected_critical_ids
     storage = get_storage()
-    json_key = build_key(str(jd.project_id), jd_id, version, "json")
-    md_key = build_key(str(jd.project_id), jd_id, version, "markdown")
+    json_key = build_key(str(jd.project_id), jd.id, version, "json")
+    md_key = build_key(str(jd.project_id), jd.id, version, "markdown")
     storage.put_text(json_key, json.dumps(payload, ensure_ascii=False, indent=2), "application/json")
     storage.put_text(md_key, render_markdown(canonical), "text/markdown")
     revision = JobSpecificationVersion(
@@ -618,39 +664,154 @@ def update_screening_policy(jd_id: str, body: ScreeningPolicyUpdate, db: Session
         else:
             report.source_specification_version_id = revision.id
             report.source_specification_version = version
-            enriched_key = build_key(str(jd.project_id), jd_id, version, "enriched_markdown")
+            enriched_key = build_key(str(jd.project_id), jd.id, version, "enriched_markdown")
             storage.put_text(enriched_key, render_markdown(canonical, enrichment_report=report), "text/markdown")
             revision.enrichment_report_json = report.model_dump(mode="json")
             revision.s3_enriched_markdown_key = enriched_key
     db.add(AuditEvent(
-        entity_type="job_specification_version", entity_id=revision.id, action="screening_policy_changed",
-        details={"previous_critical_requirement_ids": sorted(previous), "critical_requirement_ids": sorted(selected)},
+        entity_type="job_specification_version", entity_id=revision.id, action=audit_action,
+        details=audit_details,
     ))
     db.commit()
+    return revision
+
+
+@router.get("/policy", response_model=ScreeningPolicyResponse)
+def get_screening_policy(jd_id: str, db: Session = Depends(get_db)):
+    _get_jd_or_404(jd_id, db)
+    spec = specifications_for_jd(db, jd_id).first()
+    if not spec:
+        raise HTTPException(404, "No specification found for this JD.")
+    existing = load_policy_from_spec(spec.canonical_json)
+    _, _, min_years = _extract_requirements_from_spec(spec.canonical_json)
+    policy = existing if existing else suggest_jd_policy(spec.canonical_json, spec.master_context_json)
+    computed, warnings = compute_effective_weights(policy, min_years=min_years or 0.0)
+    return ScreeningPolicyResponse(
+        spec_version_id=spec.id,
+        specification_version=spec.specification_version,
+        spec_finalized=spec.lifecycle_status == JDLifecycleStatusEnum.FINALIZED,
+        policy_is_explicit=existing is not None,
+        has_tenure_target=bool(min_years and min_years > 0),
+        policy=computed,
+        validation_warnings=warnings,
+    )
+
+
+@router.post("/policy/suggest", response_model=ScreeningPolicyResponse)
+def suggest_screening_policy(jd_id: str, activate_draft: bool = False, db: Session = Depends(get_db)):
+    jd = _get_jd_or_404(jd_id, db)
+    lock_specification_revision(db, jd_id)
+    spec = specifications_for_jd(db, jd_id).first()
+    if not spec or spec.lifecycle_status != JDLifecycleStatusEnum.FINALIZED:
+        raise HTTPException(409, "Finalize the current job specification before generating a screening policy.")
+    _, _, min_years = _extract_requirements_from_spec(spec.canonical_json)
+    suggested = suggest_jd_policy(spec.canonical_json, spec.master_context_json)
+    computed, warnings = compute_effective_weights(suggested, min_years=min_years or 0.0)
+    computed.status = "SUGGESTED"
+    if activate_draft:
+        payload = copy.deepcopy(spec.canonical_json)
+        payload["evaluation_policy"] = computed.model_dump(mode="json")
+        spec = _persist_new_spec_policy_revision(
+            db, jd, spec, payload,
+            audit_action="screening_policy_suggested",
+            audit_details={"status": "SUGGESTED"},
+        )
+    return ScreeningPolicyResponse(
+        spec_version_id=spec.id,
+        specification_version=spec.specification_version,
+        spec_finalized=True,
+        policy_is_explicit=activate_draft,
+        has_tenure_target=bool(min_years and min_years > 0),
+        policy=computed,
+        validation_warnings=warnings,
+    )
+
+
+@router.put("/policy")
+def update_screening_policy(jd_id: str, body: ScreeningPolicyUpdate, db: Session = Depends(get_db)):
+    jd = _get_jd_or_404(jd_id, db)
+    lock_specification_revision(db, jd_id)
+    spec = specifications_for_jd(db, jd_id).first()
+    if not spec or spec.id != body.spec_version_id or spec.lifecycle_status != JDLifecycleStatusEnum.FINALIZED:
+        raise HTTPException(409, "The specification changed. Reload the current finalized specification.")
+
+    if body.policy is not None:
+        _, _, min_years = _extract_requirements_from_spec(spec.canonical_json)
+        try:
+            computed, warnings = compute_effective_weights(body.policy, min_years=min_years or 0.0)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        computed.status = "APPROVED"
+        computed.approved_at = datetime.now(timezone.utc)
+        existing = load_policy_from_spec(spec.canonical_json)
+        computed.policy_version = (existing.policy_version + 1) if existing else 1
+        selected = {item.requirement_id for item in computed.criteria if item.importance.value == "CRITICAL"}
+        payload = copy.deepcopy(spec.canonical_json)
+        for criterion in payload.get("evidence_requirements", []):
+            if isinstance(criterion, dict) and criterion.get("requirement_id"):
+                criterion["critical"] = criterion["requirement_id"] in selected
+        payload["evaluation_policy"] = computed.model_dump(mode="json")
+        revision = _persist_new_spec_policy_revision(
+            db, jd, spec, payload,
+            audit_action="screening_policy_approved",
+            audit_details={"policy_version": computed.policy_version, "critical_requirement_ids": sorted(selected)},
+            selected_critical_ids=selected,
+        )
+        return {
+            "spec_version_id": revision.id,
+            "specification_version": revision.specification_version,
+            "policy": computed.model_dump(mode="json"),
+            "validation_warnings": warnings,
+        }
+
+    choices = {item["requirement_id"]: item["critical"] for item in screening_criteria(spec.canonical_json)}
+    selected = set(body.critical_requirement_ids)
+    if selected - choices.keys():
+        raise HTTPException(422, "Critical requirements must be scorable must-haves in this specification.")
+    previous = {key for key, critical in choices.items() if critical}
+    if selected == previous:
+        db.commit()
+        return {"spec_version_id": spec.id, "specification_version": spec.specification_version}
+
+    payload = sync_legacy_critical_ids(spec.canonical_json, selected)
+    revision = _persist_new_spec_policy_revision(
+        db, jd, spec, payload,
+        audit_action="screening_policy_changed",
+        audit_details={"previous_critical_requirement_ids": sorted(previous), "critical_requirement_ids": sorted(selected)},
+        selected_critical_ids=selected,
+    )
     return {"spec_version_id": revision.id, "specification_version": revision.specification_version}
 
 
 @router.get("/{resume_id}", response_model=CandidateEvaluationResponse)
-def get_candidate_detail(jd_id: str, resume_id: str, evaluation_id: Optional[str] = None, db: Session = Depends(get_db)):
+def get_candidate_detail(jd_id: str, resume_id: str, evaluation_id: Optional[str] = None, blind: bool = False, db: Session = Depends(get_db)):
     resume = _get_resume_or_404(jd_id, resume_id, db)
     evaluation = _get_latest_eval(resume)
     if evaluation_id:
         evaluation = next((run for run in resume.evaluations if run.id == evaluation_id), None)
         if evaluation is None:
             raise HTTPException(404, "Screening run not found for this candidate.")
-    return _build_evaluation_response(db, resume, evaluation, specifications_for_jd(db, jd_id).first())
+    return _build_evaluation_response(db, resume, evaluation, specifications_for_jd(db, jd_id).first(), blind=blind)
 
 
 @router.get("/{resume_id}/profile/{file_format}")
-def download_resume_profile(jd_id: str, resume_id: str, file_format: Literal["json", "md"], db: Session = Depends(get_db)):
+def download_resume_profile(jd_id: str, resume_id: str, file_format: Literal["json", "md"], blind: bool = False, db: Session = Depends(get_db)):
     resume = _get_resume_or_404(jd_id, resume_id, db)
     if not resume.screening_profile_json or not resume.screening_profile_markdown:
         raise HTTPException(404, "Screen this resume to generate its profile files.")
     if file_format == "json":
-        content = json.dumps(resume.screening_profile_json, ensure_ascii=False, indent=2) + "\n"
+        profile_data = copy.deepcopy(resume.screening_profile_json)
+        if blind:
+            profile_data["contact"] = {"candidate_id": f"Candidate {resume.id[:8]}"}
+        content = json.dumps(profile_data, ensure_ascii=False, indent=2) + "\n"
         media_type = "application/json"
     else:
         content = resume.screening_profile_markdown
+        if blind:
+            lines = content.splitlines()
+            if len(lines) > 2 and " · " in lines[2]:
+                lines[2] = f"Candidate {resume.id[:8]} (Identity Masked)"
+            content = "\n".join(lines) + "\n"
         media_type = "text/markdown"
     return Response(content, media_type=media_type, headers={
         "Content-Disposition": f'attachment; filename="resume-{resume.id}.{file_format}"',
