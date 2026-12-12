@@ -243,6 +243,7 @@ def list_jds(project_id: Optional[str] = None, db: Session = Depends(get_db)):
             "status": status_val,
             "has_specification": latest_spec is not None,
             "specification_version": latest_spec.specification_version if latest_spec else None,
+            "policy_status": ((latest_spec.canonical_json or {}).get("evaluation_policy") or {}).get("status") if latest_spec else None,
             "spec_version_id": latest_spec.id if latest_spec else None,
             "lifecycle_status": latest_spec.lifecycle_status.value if latest_spec and latest_spec.lifecycle_status else None,
         })
@@ -1051,6 +1052,8 @@ def _do_resolve(db: Session, jd_id: str, answers: Dict[str, Any], answered_by: s
     )
     new_spec.metadata.prompt_version = "clarification_resolved_v1"
     new_spec.metadata.model_version = "deterministic_ekg"
+    from app.services.resume.policy import prepare_policy
+    prepare_policy(new_spec, spec_version.canonical_json)
 
     # Pass original JD, initial analysis, deterministic extraction results,
     # and updated clarification context back to Ollama to generate the final, refined Markdown.

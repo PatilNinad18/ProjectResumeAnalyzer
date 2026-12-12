@@ -176,6 +176,10 @@ class CandidateEvaluation(Base):
     spec_checksum = Column(String(64), nullable=True)
     active_run_key = Column(String(64), nullable=True, unique=True, index=True)
     profile_batch_id = Column(String(36), nullable=True, index=True)
+    policy_snapshot_json = Column(JSON, nullable=True)
+    category_scores_json = Column(JSON, nullable=True)
+    review_signals_json = Column(JSON, nullable=True)
+    blind_evaluated = Column(Boolean, nullable=True)
 
     # Retained for older databases. The API compares the pinned inputs to the current revision.
     spec_outdated = Column(Boolean, nullable=False, default=False)

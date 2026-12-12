@@ -21,6 +21,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, UUID4
+from app.services.resume.policy import Category, Importance, JDEvaluationPolicy
 from typing import Annotated
 
 
@@ -60,93 +61,6 @@ class ParseQualityCheck(BaseModel):
     word_count:     int
     alpha_ratio:    float
     failure_reason: Optional[str] = None
-    hidden_text_signals: List[Dict[str, Any]] = Field(default_factory=list)
-
-
-# ---------------------------------------------------------------------------
-# JD-Specific Weighted Policy Models
-# ---------------------------------------------------------------------------
-
-class ImportanceLevel(str, enum.Enum):
-    CRITICAL      = "CRITICAL"       # 2.0x + caps STRONG_MATCH unless MET
-    MUST_HAVE     = "MUST_HAVE"      # 1.5x + caps STRONG_MATCH if NOT_EVIDENCED
-    IMPORTANT     = "IMPORTANT"      # 1.2x
-    PREFERRED     = "PREFERRED"      # 0.8x
-    OPTIONAL      = "OPTIONAL"       # 0.4x
-    NOT_IMPORTANT = "NOT_IMPORTANT"  # 0.0x (excluded)
-
-
-class EvaluationCategoryKey(str, enum.Enum):
-    TECHNICAL_SKILLS    = "technical_skills"
-    RELEVANT_EXPERIENCE = "relevant_experience"
-    DOMAIN_EXPERTISE    = "domain_expertise"
-    ANALYTICAL_ABILITY  = "analytical_ability"
-    COMMUNICATION       = "communication"
-    LEADERSHIP          = "leadership"
-    AI_PROFICIENCY      = "ai_proficiency"
-    OTHER_ROLE_SPECIFIC = "other_role_specific"
-
-
-class CategoryWeightConfig(BaseModel):
-    category: EvaluationCategoryKey
-    label: str
-    weight_percent: float = Field(ge=0.0, le=100.0)
-    enabled: bool = True
-    suggested_weight_percent: Optional[float] = None
-    rationale: Optional[str] = None
-
-
-class CriterionPolicyItem(BaseModel):
-    requirement_id: str
-    text: str
-    category: EvaluationCategoryKey = EvaluationCategoryKey.TECHNICAL_SKILLS
-    importance: ImportanceLevel = ImportanceLevel.MUST_HAVE
-    weight_multiplier: float = Field(ge=0.0, le=5.0, default=1.5)
-    effective_weight_percent: Optional[float] = Field(
-        None, ge=0.0, le=100.0,
-        description="Combined share of total 100% score = category_weight * (multiplier / sum_category_multipliers).",
-    )
-    critical: bool = False
-
-
-class OptionalModulesConfig(BaseModel):
-    communication_assessment: bool = False
-    ai_proficiency_assessment: bool = False
-    similarity_detection: bool = True         # same-JD review signal only
-    anomaly_detection: bool = True            # review signal only
-    nlp_semantic_matching: bool = True        # EKG synonym/hierarchy matching
-    blind_screening_mode: Literal["OFF", "STANDARD", "STRICT"] = "STANDARD"
-
-
-class JDEvaluationPolicy(BaseModel):
-    policy_version: int = 1
-    status: Literal["SUGGESTED", "APPROVED"] = "SUGGESTED"
-    categories: List[CategoryWeightConfig] = Field(default_factory=list)
-    criteria: List[CriterionPolicyItem] = Field(default_factory=list)
-    optional_modules: OptionalModulesConfig = Field(default_factory=OptionalModulesConfig)
-    approved_by: Optional[str] = None
-    approved_at: Optional[datetime] = None
-
-
-class CategoryScoreBreakdown(BaseModel):
-    category: EvaluationCategoryKey
-    label: str
-    configured_weight_percent: float
-    normalized_weight_percent: float
-    subscore: float
-    points_available: float
-    points_earned: float
-    met_count: int = 0
-    partial_count: int = 0
-    not_evidenced_count: int = 0
-
-
-class ReviewSignal(BaseModel):
-    """Non-scoring diagnostic signal surfaced for recruiter verification."""
-    type: str
-    severity: Literal["info", "warning"] = "info"
-    message: str
-    details: Dict[str, Any] = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -203,9 +117,10 @@ class RequirementEvaluation(BaseModel):
     quote_verified: Optional[bool] = None
     searched_keywords: List[str] = Field(default_factory=list)
     critical: bool = False
-    eval_category: Optional[EvaluationCategoryKey] = None
-    importance: Optional[ImportanceLevel] = None
-    effective_weight_percent: Optional[float] = None
+    requirement_id: str | None = None
+    competency: Category | None = None
+    importance: Importance | None = None
+    matched_equivalent: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +150,6 @@ class ScoreBreakdown(BaseModel):
     experience_points:    Optional[float] = None
     experience_years_required: Optional[float] = None
     critical_to_verify:   List[str] = Field(default_factory=list)
-    category_scores:      Dict[str, CategoryScoreBreakdown] = Field(default_factory=dict)
     warning:               Optional[str] = None   # e.g. "NO_EVALUATION_CRITERIA_DEFINED"
 
 
@@ -334,24 +248,43 @@ class ScreeningCriterion(BaseModel):
 class ScreeningPolicyUpdate(BaseModel):
     spec_version_id: str
     critical_requirement_ids: List[str] = Field(default_factory=list)
-    policy: Optional[JDEvaluationPolicy] = None
+    policy: JDEvaluationPolicy | None = None
+    approved_by: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)] | None = None
 
 
 class ScreeningPolicyResponse(BaseModel):
     spec_version_id: str
     specification_version: int
-    spec_finalized: bool = False
-    policy_is_explicit: bool = False
-    has_tenure_target: bool = False
     policy: JDEvaluationPolicy
-    validation_warnings: List[str] = Field(default_factory=list)
+    legacy: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
+class CategoryScore(BaseModel):
+    category: Category
+    label: str
+    points_available: float
+    points_earned: float
+    subscore: float
+
+
+class ReviewSignal(BaseModel):
+    code: str
+    message: str
+    related_candidate_id: str | None = None
+
+
+class EvaluationContext(BaseModel):
+    category_scores: list[CategoryScore] = Field(default_factory=list)
+    review_signals: list[ReviewSignal] = Field(default_factory=list)
+    blind_evaluated: bool | None = None
 
 
 # ---------------------------------------------------------------------------
 # Full evaluation response
 # ---------------------------------------------------------------------------
 
-class CandidateEvaluationResponse(BaseModel):
+class CandidateEvaluationResponse(EvaluationContext):
     """Full deep-dive evaluation for a single candidate."""
     candidate_resume_id:   str
     job_description_id:    str
@@ -364,6 +297,9 @@ class CandidateEvaluationResponse(BaseModel):
     override_history:      List[ScreeningOverrideEvent] = Field(default_factory=list)
     can_override:          bool = False
     has_resume_profile:    bool = False
+    policy_snapshot: JDEvaluationPolicy | None = None
+    candidate_label: str | None = None
+    filename: str | None = None
 
     status:        ScreeningStatus
     review_reason: Optional[str] = None
@@ -385,11 +321,7 @@ class CandidateEvaluationResponse(BaseModel):
     detailed_evaluations:         List[RequirementEvaluation] = []
     validation_checkpoints:       List[ValidationCheckpoint]  = []
     timeline_observations:        List[str] = []   # Neutral notes (NOT penalties)
-    review_signals:               List[ReviewSignal] = Field(default_factory=list)
     tailored_interview_questions: List[str] = []
-    policy_snapshot:              Optional[JDEvaluationPolicy] = None
-    category_scores:              Dict[str, CategoryScoreBreakdown] = Field(default_factory=dict)
-    blind_evaluated:              bool = False
 
     # Recruiter override fields (None if no override applied)
     recruiter_override_tier:  Optional[MatchTier] = None
@@ -408,14 +340,15 @@ class CandidateEvaluationResponse(BaseModel):
 # Leaderboard (compact list item for the ranking table)
 # ---------------------------------------------------------------------------
 
-class ScreeningLeaderboardItem(BaseModel):
+class ScreeningLeaderboardItem(EvaluationContext):
     """Compact candidate entry for the recruiter leaderboard table."""
     rank:                   Optional[int]
     candidate_resume_id:    str
     evaluation_id:         Optional[str] = None
     has_override:          bool = False
-    filename:               str
+    filename:               str | None
     candidate_name:         Optional[str]
+    candidate_label: str | None = None
     email:                  Optional[str]
     total_experience_years: Optional[float]
     overall_score:          Optional[int]
@@ -431,8 +364,6 @@ class ScreeningLeaderboardItem(BaseModel):
     spec_outdated:          bool = False    # True if evaluated against an older spec
     # Show effective tier (recruiter override wins if present)
     effective_tier:         Optional[MatchTier] = None
-    category_scores_summary: Dict[str, float] = Field(default_factory=dict)
-    review_signals_count:   int = 0
     created_at:             Optional[datetime]
 
     model_config = ConfigDict(from_attributes=True)
@@ -446,8 +377,7 @@ class ScreeningLeaderboardResponse(BaseModel):
     specification_version: Optional[int] = None
     spec_finalized:     bool = False
     criteria:           List[ScreeningCriterion] = Field(default_factory=list)
-    policy:             Optional[JDEvaluationPolicy] = None
-    policy_status:      Optional[Literal["SUGGESTED", "APPROVED"]] = None
+    policy_status: Literal["SUGGESTED", "APPROVED"] | None = None
 
 
 # ---------------------------------------------------------------------------

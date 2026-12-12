@@ -206,12 +206,19 @@ def test_batch_jds_keep_questions_isolated_and_screen_after_finalization(fake_re
             base = f"/api/jds/{role_id}/resumes"
             spec_id = saved_jobs[role_id]["spec_version_id"]
             assert spec_id
-            assert client.post(f"{base}/screen", json={"spec_version_id": spec_id}).status_code == 404
+            assert client.post(f"{base}/screen", json={"spec_version_id": spec_id}).status_code == 409
             uploaded = client.post(base, files=files)
             assert uploaded.status_code == 202, uploaded.text
             candidate_id = uploaded.json()["uploaded"][0]["candidate_resume_id"]
             assert candidate_id not in candidate_ids
             candidate_ids.add(candidate_id)
+            suggested = client.get(f"{base}/policy").json()
+            assert suggested["policy"]["status"] == "SUGGESTED"
+            assert client.post(f"{base}/screen", json={"spec_version_id": spec_id}).status_code == 409
+            approved = client.put(f"{base}/policy", json={"spec_version_id": spec_id,
+                "policy": suggested["policy"], "approved_by": "Test recruiter"})
+            assert approved.status_code == 200, approved.text
+            spec_id = approved.json()["spec_version_id"]
             queued = client.post(
                 f"{base}/screen",
                 json={"spec_version_id": spec_id, "candidate_resume_ids": [candidate_id], "profile_batch_id": profile_batch_id},

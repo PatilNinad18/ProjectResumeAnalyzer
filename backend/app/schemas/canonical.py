@@ -24,6 +24,7 @@ from functools import lru_cache
 from typing import Annotated, Any, Callable, Dict, List, Optional
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from app.services.resume.policy import JDEvaluationPolicy
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +587,7 @@ class JobEvaluationSpecification(_Base):
 
     must_have_requirements: StrList = Field(default_factory=list)
     preferred_requirements: StrList = Field(default_factory=list)
+    evaluation_policy: JDEvaluationPolicy | None = None
 
     responsibility_requirement_mapping: Annotated[List[ResponsibilityRequirementMapping], BeforeValidator(_items(lambda s: {"responsibility": s}))] = Field(default_factory=list)
     requirement_interpretations: Annotated[List[RequirementInterpretation], BeforeValidator(_items(lambda s: {"explicit_requirement": s}))] = Field(default_factory=list)

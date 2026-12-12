@@ -1,152 +1,58 @@
-"""
-Anomaly Detection for Resume Claims & Timelines (v2.2)
-======================================================
-Produces strictly non-scoring ReviewSignal dicts to alert recruiters about factual
-inconsistencies worth verifying in an interview:
-  - Claimed summary tenure vs. computed interval-unioned job/internship tenure
-  - Chronological anomalies (future end dates, inverted dates)
-  - Technology release-age plausibility (e.g., claiming 10 years of FastAPI released in 2018)
-
-IMPORTANT:
-  - Career gaps are NEVER flagged as negative anomalies.
-  - Review signals NEVER deduct points from overall_score or alter match_tier.
-"""
-from __future__ import annotations
-
-import re
+"""Neutral chronology and experience signals for recruiter verification."""
 from datetime import date
-from typing import Any, Dict, List, Optional
+import re
 
-_CLAIMED_YEARS_RE = re.compile(
-    r"\b(\d+(?:\.\d+)?)\+?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:[a-zA-Z\s,/&-]{0,40})?\bexperience\b",
-    re.I,
-)
+from app.services.resume.evidence import ResumeEvidence
+from app.services.resume.profiler import _DATE_RANGE_RE, _parse_month_year
 
-# Public initial release years for major modern technologies (conservative buffer applied)
-_TECH_RELEASE_YEARS: Dict[str, int] = {
-    "fastapi": 2018,
-    "kubernetes": 2014,
-    "k8s": 2014,
-    "docker": 2013,
-    "react": 2013,
-    "next.js": 2016,
-    "nextjs": 2016,
-    "pytorch": 2016,
-    "tensorflow": 2015,
-    "langchain": 2022,
-    "llamaindex": 2022,
-    "rust": 2015,
-    "typescript": 2012,
-    "snowflake": 2014,
-    "terraform": 2014,
-    "graphql": 2015,
-    "svelte": 2016,
-    "tailwind": 2017,
+# Earliest public availability by year, rounded conservatively for year-only resumes.
+PUBLIC_YEARS = {
+    "Kubernetes": 2014,  # https://kubernetes.io/blog/2024/06/06/10-years-of-kubernetes/
+    "GitHub Copilot": 2021,  # https://github.blog/news-insights/product-news/introducing-github-copilot-ai-pair-programmer/
+    "ChatGPT": 2022,  # https://openai.com/index/chatgpt/
 }
-
-_TECH_YEARS_CLAIM_RE = re.compile(
-    r"\b(\d+(?:\.\d+)?)\+?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:experience\s+(?:with|in)\s+)?"
-    r"(" + "|".join(re.escape(k) for k in sorted(_TECH_RELEASE_YEARS, key=len, reverse=True)) + r")\b",
-    re.I,
-)
+CLAIM = re.compile(r"(?:\bover\s+)?(\d+(?:\.\d+)?)\s*\+?\s+years?\s+(?:of\s+)?(?:professional\s+|work\s+|overall\s+)?experience\b", re.I)
 
 
-def detect_resume_anomalies(
-    resume_text: str,
-    parsed_profile: Optional[Dict[str, Any]],
-    *,
-    current_year: Optional[int] = None,
-) -> List[Dict[str, Any]]:
-    """
-    Scan parsed resume text and profile for objective date/claim discrepancies.
-    Returns a list of ReviewSignal dicts (severity="info"|"warning", message, details).
-    """
-    if not resume_text:
-        return []
+def anomaly_signals(text: str, profile: dict) -> list[dict]:
+    signals: dict[str, dict] = {}
 
-    today = date.today()
-    ref_year = current_year or today.year
-    signals: List[Dict[str, Any]] = []
-    profile = parsed_profile or {}
-    computed_years = float(profile.get("total_experience_years") or 0.0)
-    work_history = profile.get("work_history") or []
+    def flag(code: str, message: str) -> None:
+        signals[code] = {"code": code, "message": message}
 
-    # 1. Claimed overall experience vs. dated job+internship tenure
-    claimed_matches = []
-    for m in _CLAIMED_YEARS_RE.finditer(resume_text):
-        try:
-            yrs = float(m.group(1))
-            if 0 < yrs <= 50:
-                claimed_matches.append((yrs, m.group(0)))
-        except ValueError:
-            pass
+    roles = profile.get("work_history") or []
+    years = profile.get("total_experience_years") or 0
+    claims = [float(match.group(1)) for section, line in ResumeEvidence._passages(text)
+              if section in ("", "non_work_headers") for match in CLAIM.finditer(line)]
+    if roles and claims and max(claims) - years >= 1:
+        flag("tenure_claim", "The stated overall experience exceeds the time documented by dated roles. Verify the dates or omitted work.")
 
-    if claimed_matches:
-        max_claimed, claim_phrase = max(claimed_matches, key=lambda x: x[0])
-        if max_claimed - computed_years >= 2.0 and (computed_years > 0 or len(work_history) == 0):
-            signals.append({
-                "type": "tenure_claim_mismatch",
-                "severity": "warning",
-                "message": (
-                    f"Resume states '{claim_phrase}' ({max_claimed:g}y), while verified job/internship "
-                    f"date ranges sum to {computed_years:.1f}y. Confirm full career timeline in interview."
-                ),
-                "details": {
-                    "claimed_years": max_claimed,
-                    "computed_years": computed_years,
-                },
-            })
-
-    # 2. Future dates in work history
-    for entry in work_history:
-        end_iso = entry.get("end_date")
-        start_iso = entry.get("start_date")
-        role_label = entry.get("title") or entry.get("company") or "Listed role"
-        if end_iso:
+    for section, line in ResumeEvidence._passages(text):
+        if section != "experience":
+            continue
+        for match in _DATE_RANGE_RE.finditer(line):
             try:
-                end_d = date.fromisoformat(end_iso)
-                if end_d > today and (end_d - today).days > 45:
-                    signals.append({
-                        "type": "future_work_date",
-                        "severity": "warning",
-                        "message": f"Role '{role_label}' lists a future end date ({end_iso}). Verify employment dates.",
-                        "details": {"end_date": end_iso, "role": role_label},
-                    })
-                if start_iso:
-                    start_d = date.fromisoformat(start_iso)
-                    if start_d > end_d:
-                        signals.append({
-                            "type": "inverted_work_date",
-                            "severity": "warning",
-                            "message": f"Role '{role_label}' has start date ({start_iso}) after end date ({end_iso}).",
-                            "details": {"start_date": start_iso, "end_date": end_iso},
-                        })
+                start, end = (_parse_month_year(value) for value in match.groups())
             except ValueError:
-                pass
+                continue
+            if start and end and start > end:
+                flag("reversed_dates", "An employment date range ends before its start. Verify the date range.")
 
-    # 3. Technology release-age plausibility check (allow +1y beta/early-adopter buffer)
-    seen_techs = set()
-    for m in _TECH_YEARS_CLAIM_RE.finditer(resume_text):
+    full_time = []
+    for role in roles:
         try:
-            yrs = float(m.group(1))
-            tech_raw = m.group(2)
-            tech_key = tech_raw.lower()
-            release_year = _TECH_RELEASE_YEARS.get(tech_key)
-            if release_year and tech_key not in seen_techs:
-                max_possible = (ref_year - release_year) + 1
-                if yrs > max_possible:
-                    seen_techs.add(tech_key)
-                    signals.append({
-                        "type": "technology_timeline_check",
-                        "severity": "warning",
-                        "message": (
-                            f"Resume claims {yrs:g}+ years with '{tech_raw}' "
-                            f"(released ~{release_year}, ~{ref_year - release_year} years ago). "
-                            "Clarify scope and exact tooling history."
-                        ),
-                        "details": {"technology": tech_raw, "claimed_years": yrs, "release_year": release_year},
-                    })
+            start = date.fromisoformat(role.get("start_date") or "")
+            end = date.fromisoformat(role.get("end_date") or "")
         except ValueError:
-            pass
-
-    return signals
+            continue
+        description = role.get("description") or ""
+        # Look for an explicit employment type in the role header or at the start of the body.
+        if re.search(r"\bfull[ -]time\b", (role.get("title") or "") + " " + description[:90], re.I):
+            full_time.append((start, end))
+        for technology, year in PUBLIC_YEARS.items():
+            if end.year < year and re.search(rf"(?<!\w){re.escape(technology)}(?!\w)", description, re.I):
+                flag("technology_dates", "A dated role mentions a technology before its recorded public release year. Verify the role and technology dates.")
+    full_time.sort()
+    if any(next_start < end for index, (_, end) in enumerate(full_time) for next_start, _ in full_time[index + 1:]):
+        flag("overlapping_full_time", "Two roles marked full-time have overlapping dates. Verify the employment arrangements.")
+    return list(signals.values())

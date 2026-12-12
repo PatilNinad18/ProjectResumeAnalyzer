@@ -4,32 +4,25 @@ import {
   triggerScreening,
   fetchScreeningLeaderboard,
   fetchCandidateDetail,
-  fetchScreeningPolicy,
-  suggestScreeningPolicy,
   deleteCandidateResume,
   saveScreeningOverride,
-  updateScreeningPolicy,
+  type BlindMode,
   type ScreeningLeaderboardItem,
   type CandidateEvaluationDetail,
   type BatchResumeUploadResponse,
   type ScreeningLeaderboardResponse,
   type ScreeningOverrideRequest,
-  type ScreeningPolicyResponse,
-  type JDEvaluationPolicy,
 } from "@/lib/screening_api";
 
 export type SortKey = "rank" | "score" | "tier" | "name" | "experience";
-export type TierFilter = "ALL" | "STRONG_MATCH" | "POTENTIAL_MATCH" | "NOT_A_FIT" | "REVIEW" | "OUTDATED";
+export type TierFilter = "ALL" | "STRONG_MATCH" | "POTENTIAL_MATCH" | "NOT_A_FIT" | "REVIEW" | "OUTDATED" | "SIGNALS";
 
 export interface UseCandidateScreeningReturn {
   // State
   jdId: string | null;
   candidates: ScreeningLeaderboardItem[];
   totalCandidates: number;
-  screeningSpec: Pick<ScreeningLeaderboardResponse, "spec_version_id" | "specification_version" | "spec_finalized" | "criteria" | "policy" | "policy_status"> | null;
-  policyResponse: ScreeningPolicyResponse | null;
-  blindMode: boolean;
-  setBlindMode: (blind: boolean) => void;
+  screeningSpec: Pick<ScreeningLeaderboardResponse, "spec_version_id" | "specification_version" | "spec_finalized" | "criteria" | "policy_status"> | null;
   selectedCandidate: CandidateEvaluationDetail | null;
   isDrawerOpen: boolean;
   isUploading: boolean;
@@ -47,8 +40,6 @@ export interface UseCandidateScreeningReturn {
   openCandidateDetail: (resumeId: string, evaluationId?: string) => Promise<void>;
   handleScreenCandidate: (resumeId: string) => Promise<void>;
   handleOverride: (body: ScreeningOverrideRequest) => Promise<void>;
-  handlePolicyChange: (criticalIds: string[], policy?: JDEvaluationPolicy) => Promise<void>;
-  handleSuggestPolicy: () => Promise<void>;
   closeDrawer: () => void;
   handleDeleteCandidate: (resumeId: string) => Promise<void>;
   setSortKey: (k: SortKey) => void;
@@ -60,13 +51,11 @@ export interface UseCandidateScreeningReturn {
 
 const POLL_INTERVAL_MS = 3000;
 
-export function useCandidateScreening(): UseCandidateScreeningReturn {
+export function useCandidateScreening(blind: BlindMode = "off"): UseCandidateScreeningReturn {
   const [jdId, setJdIdState] = useState<string | null>(null);
   const [candidates, setCandidates] = useState<ScreeningLeaderboardItem[]>([]);
   const [totalCandidates, setTotalCandidates] = useState(0);
   const [screeningSpec, setScreeningSpec] = useState<UseCandidateScreeningReturn["screeningSpec"]>(null);
-  const [policyResponse, setPolicyResponse] = useState<ScreeningPolicyResponse | null>(null);
-  const [blindMode, setBlindMode] = useState<boolean>(false);
   const [selectedCandidate, setSelectedCandidate] = useState<CandidateEvaluationDetail | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -88,7 +77,6 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
     setCandidates([]);
     setTotalCandidates(0);
     setScreeningSpec(null);
-    setPolicyResponse(null);
     setJdIdState(id);
     currentJdIdRef.current = id;
   }, []);
@@ -97,17 +85,15 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
     const id = currentJdIdRef.current;
     if (!id) return;
     try {
-      const data = await fetchScreeningLeaderboard(id, blindMode);
+      const data = await fetchScreeningLeaderboard(id, blind);
       if (currentJdIdRef.current !== id) return;
       setCandidates(data.candidates);
       setTotalCandidates(data.total_candidates);
       setScreeningSpec(data);
-      const pol = await fetchScreeningPolicy(id).catch(() => null);
-      if (currentJdIdRef.current === id && pol) setPolicyResponse(pol);
     } catch (e: unknown) {
       // silently fail during polling to avoid UI flicker
     }
-  }, [blindMode]);
+  }, [blind]);
 
   const isPolling = candidates.some(
     (candidate) => candidate.evaluation_id !== null && (candidate.status === "QUEUED" || candidate.status === "ANALYZING")
@@ -174,7 +160,7 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
     setIsLoadingDetail(true);
     setIsDrawerOpen(true);
     try {
-      const detail = await fetchCandidateDetail(id, resumeId, evaluationId, blindMode);
+      const detail = await fetchCandidateDetail(id, resumeId, evaluationId, blind);
       if (detailRequestRef.current === request) setSelectedCandidate(detail);
     } catch (e: unknown) {
       if (detailRequestRef.current === request) {
@@ -184,7 +170,7 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
     } finally {
       if (detailRequestRef.current === request) setIsLoadingDetail(false);
     }
-  }, [blindMode]);
+  }, [blind]);
 
   const closeDrawer = useCallback(() => {
     detailRequestRef.current++;
@@ -207,21 +193,6 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
     if (detailRequestRef.current === request) await openCandidateDetail(resumeId);
   }, [openCandidateDetail, refreshLeaderboard, selectedCandidate]);
 
-  const handlePolicyChange = useCallback(async (criticalIds: string[], policy?: JDEvaluationPolicy) => {
-    const id = currentJdIdRef.current;
-    const specId = policyResponse?.spec_version_id ?? screeningSpec?.spec_version_id;
-    if (!id || !specId) throw new Error("Open the current finalized specification.");
-    await updateScreeningPolicy(id, specId, criticalIds, policy);
-    await refreshLeaderboard();
-  }, [policyResponse, refreshLeaderboard, screeningSpec]);
-
-  const handleSuggestPolicy = useCallback(async () => {
-    const id = currentJdIdRef.current;
-    if (!id) return;
-    const suggested = await suggestScreeningPolicy(id, false);
-    if (currentJdIdRef.current === id) setPolicyResponse(suggested);
-  }, []);
-
   const handleDeleteCandidate = useCallback(async (resumeId: string) => {
     const id = currentJdIdRef.current;
     if (!id) return;
@@ -242,12 +213,14 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
       list = list.filter((c) => c.status === "NEEDS_REVIEW" || c.status === "PARSE_FAILED");
     } else if (tierFilter === "OUTDATED") {
       list = list.filter((c) => c.spec_outdated);
+    } else if (tierFilter === "SIGNALS") {
+      list = list.filter((c) => Boolean(c.review_signals?.length));
     } else if (tierFilter !== "ALL") {
       list = list.filter((c) => (c.effective_tier ?? c.match_tier) === tierFilter);
     }
     list.sort((a, b) => {
       if (sortKey === "score") return (b.overall_score ?? -1) - (a.overall_score ?? -1);
-      if (sortKey === "name") return (a.candidate_name ?? "").localeCompare(b.candidate_name ?? "");
+      if (sortKey === "name") return (a.candidate_label ?? a.candidate_name ?? "").localeCompare(b.candidate_label ?? b.candidate_name ?? "");
       if (sortKey === "experience") return (b.total_experience_years ?? 0) - (a.total_experience_years ?? 0);
       if (sortKey === "tier") {
         const order = { STRONG_MATCH: 0, POTENTIAL_MATCH: 1, NOT_A_FIT: 2 };
@@ -261,11 +234,11 @@ export function useCandidateScreening(): UseCandidateScreeningReturn {
   })();
 
   return {
-    jdId, candidates, totalCandidates, screeningSpec, policyResponse, blindMode, setBlindMode, selectedCandidate, isDrawerOpen,
+    jdId, candidates, totalCandidates, screeningSpec, selectedCandidate, isDrawerOpen,
     isUploading, isScreening, isPolling, isLoadingDetail, uploadResult, error,
     sortKey, tierFilter,
     setJdId, handleUpload, handleScreenAll, openCandidateDetail, closeDrawer, handleScreenCandidate,
-    handleOverride, handlePolicyChange, handleSuggestPolicy,
+    handleOverride,
     handleDeleteCandidate, setSortKey, setTierFilter, setError, refreshLeaderboard,
     filteredAndSorted,
   };

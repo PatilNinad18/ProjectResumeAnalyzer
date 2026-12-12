@@ -212,6 +212,8 @@ def process_job_description_version(
         stage("GENERATING", "Saving independent specification artifacts", 95)
         lock_specification_revision(db, jd_version.job_description_id)
         previous = specifications_for_jd(db, jd_version.job_description_id).first()
+        from app.services.resume.policy import prepare_policy
+        prepare_policy(spec, previous.canonical_json if previous else None)
         version = previous.specification_version + 1 if previous else 1
         spec.metadata.specification_version = version
         baseline_markdown = render_markdown(spec)

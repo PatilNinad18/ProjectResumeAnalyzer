@@ -37,6 +37,8 @@ from app.services.resume.ollama_screening import (
     evaluate_with_ollama, resume_markdown, structure_resume, work_date_evidence,
 )
 from app.services.resume.storage import resume_file_path
+from app.services.resume.evaluator import build_screening_result
+from app.services.resume.policy import JDEvaluationPolicy, active_criteria
 from app.services.specification_versions import specification_checksum
 from app.services.storage import checksum
 
@@ -129,6 +131,14 @@ def process_candidate_evaluation(db: Session, evaluation_id: str) -> None:
             _finish_without_score(db, evaluation, ScreeningStatusEnum.NEEDS_REVIEW, issue)
             return
 
+        if raw_policy := spec_json.get("evaluation_policy"):
+            policy = JDEvaluationPolicy.model_validate(raw_policy)
+            if not active_criteria(policy):
+                result = build_screening_result({}, [], [], None, [], provenance={}, policy=policy)
+                evaluation.score_breakdown = result["score_breakdown"]
+                _finish_without_score(db, evaluation, ScreeningStatusEnum.NEEDS_REVIEW, NO_CRITERIA_REVIEW)
+                return
+
         parsed_profile = profile_resume(resume_text)
         source_hash = checksum(resume_text)
         structured = _cached_profile(db, resume, evaluation, source_hash)
@@ -147,41 +157,23 @@ def process_candidate_evaluation(db: Session, evaluation_id: str) -> None:
         resume.total_experience_years   = parsed_profile.get("total_experience_years") or 0.0
         db.commit()
 
-        from app.services.resume.policy import load_policy_from_spec
-        from app.services.resume.similarity import detect_same_jd_similarity
-
-        policy = load_policy_from_spec(spec_json)
-        hidden_signals = list((resume.parse_quality_check or {}).get("hidden_text_signals") or [])
-        sim_signals: list[dict] = []
-        sim_enabled = True if policy is None else policy.optional_modules.similarity_detection
-        blind_on = True if policy is None else (policy.optional_modules.blind_screening_mode != "OFF")
-        if sim_enabled:
-            peers = (
-                db.query(CandidateResume)
-                .filter(
-                    CandidateResume.job_description_id == evaluation.job_description_id,
-                    CandidateResume.id != resume.id,
-                )
-                .all()
-            )
-            peer_dicts = [
-                {
-                    "id": p.id,
-                    "file_hash": p.file_hash,
-                    "candidate_name": p.candidate_name,
-                    "parsed_text": p.parsed_text,
-                }
-                for p in peers
-                if p.parsed_text
-            ]
-            sim_signals = detect_same_jd_similarity(
-                resume.id, resume_text, resume.file_hash, peer_dicts, blind_mode=blind_on,
-            )
-
-        result = evaluate_with_ollama(
-            resume_text, parsed_profile, structured, spec_json, model,
-            extra_review_signals=hidden_signals + sim_signals,
-        )
+        result = evaluate_with_ollama(resume_text, parsed_profile, structured, spec_json, model)
+        modules = (spec_json.get("evaluation_policy") or {}).get("optional_modules", {})
+        signals = []
+        if modules.get("anomalies"):
+            from app.services.resume.anomalies import anomaly_signals
+            signals.extend(anomaly_signals(resume_text, parsed_profile))
+        if modules.get("similarity") and resume.file_hash:
+            from app.services.resume.similarity import similarity_signals
+            peers = db.query(CandidateResume.id, CandidateResume.parsed_text).filter(
+                CandidateResume.job_description_id == resume.job_description_id,
+                CandidateResume.id != resume.id, CandidateResume.file_hash != resume.file_hash,
+                CandidateResume.parsed_text.is_not(None),
+            ).order_by(CandidateResume.id).all()
+            signals.extend(similarity_signals(resume_text, peers))
+        evaluation.review_signals_json = signals
+        evaluation.blind_evaluated = True
+        evaluation.score_breakdown = result["score_breakdown"]
         if result["overall_score"] is None:
             _finish_without_score(db, evaluation, ScreeningStatusEnum.NEEDS_REVIEW, NO_CRITERIA_REVIEW)
             return
@@ -194,12 +186,8 @@ def process_candidate_evaluation(db: Session, evaluation_id: str) -> None:
         evaluation.detailed_evaluations     = result["detailed_evaluations"]
         evaluation.validation_checkpoints   = result["validation_checkpoints"]
         evaluation.timeline_observations    = result["timeline_observations"]   # renamed from red_flags
-        evaluation.review_signals_json      = result.get("review_signals") or []
-        evaluation.category_scores_json     = result.get("category_scores") or {}
-        evaluation.policy_snapshot_json     = result.get("policy_snapshot")
-        evaluation.blind_evaluated          = bool(result.get("blind_evaluated", False))
         evaluation.tailored_interview_questions = result["tailored_interview_questions"]
-        evaluation.score_breakdown          = result["score_breakdown"]
+        evaluation.category_scores_json = result["category_scores"]
         evaluation.quote_verification_pass  = result.get("quote_verification_pass", True)
         evaluation.status                   = ScreeningStatusEnum.COMPLETED
         evaluation.completed_at             = datetime.now(timezone.utc)

@@ -1,4 +1,3 @@
-import { useState } from "react";
 import styles from "./CandidateLeaderboard.module.css";
 import type { ScreeningLeaderboardItem, MatchTier, ScreeningStatus } from "@/lib/screening_api";
 import type { SortKey, TierFilter } from "@/hooks/useCandidateScreening";
@@ -8,8 +7,6 @@ interface CandidateLeaderboardProps {
   totalCandidates: number;
   sortKey: SortKey;
   tierFilter: TierFilter;
-  blindMode?: boolean;
-  onToggleBlindMode?: (blind: boolean) => void;
   onSortChange: (key: string) => void;
   onTierFilterChange: (filter: string) => void;
   onSelectCandidate: (resumeId: string) => void;
@@ -65,16 +62,8 @@ function StatusPill({ status }: { status: ScreeningStatus }) {
 
 export default function CandidateLeaderboard({
   candidates, totalCandidates, sortKey, tierFilter,
-  blindMode: controlledBlind, onToggleBlindMode,
   onSortChange, onTierFilterChange, onSelectCandidate, onDeleteCandidate,
 }: CandidateLeaderboardProps) {
-  const [localBlind, setLocalBlind] = useState(false);
-  const blindMode = controlledBlind ?? localBlind;
-  const toggleBlind = () => {
-    const next = !blindMode;
-    if (onToggleBlindMode) onToggleBlindMode(next);
-    else setLocalBlind(next);
-  };
   return (
     <div className={styles.leaderboardCard}>
       {/* Controls */}
@@ -82,24 +71,16 @@ export default function CandidateLeaderboard({
         <div className={styles.controlsLeft}>
           <span className={styles.resultCount}>{candidates.length} of {totalCandidates}</span>
           <div className={styles.filterBtns}>
-            {(["ALL", "STRONG_MATCH", "POTENTIAL_MATCH", "NOT_A_FIT", "REVIEW", "OUTDATED"] as TierFilter[]).map((f) => (
+            {(["ALL", "STRONG_MATCH", "POTENTIAL_MATCH", "NOT_A_FIT", "REVIEW", "OUTDATED", "SIGNALS"] as TierFilter[]).map((f) => (
               <button
                 key={f}
                 className={`${styles.filterBtn} ${tierFilter === f ? styles.filterActive : ""}`}
                 onClick={() => onTierFilterChange(f)}
               >
-                {f === "ALL" ? "All" : f === "STRONG_MATCH" ? "🟢 Strong" : f === "POTENTIAL_MATCH" ? "🟡 Potential" : f === "REVIEW" ? "Needs review" : f === "OUTDATED" ? "Needs rerun" : "🔴 Limited evidence"}
+                {f === "ALL" ? "All" : f === "STRONG_MATCH" ? "🟢 Strong" : f === "POTENTIAL_MATCH" ? "🟡 Potential" : f === "REVIEW" ? "Needs review" : f === "OUTDATED" ? "Needs rerun" : f === "SIGNALS" ? "Review signals" : "🔴 Limited evidence"}
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            className={`${styles.blindToggleBtn} ${blindMode ? styles.blindToggleActive : ""}`}
-            onClick={toggleBlind}
-            title="Toggle Blind Screening Mode to mask candidate names, emails, and filenames"
-          >
-            {blindMode ? "🙈 Blind Mode ON" : "👁️ Blind Mode OFF"}
-          </button>
         </div>
         <div className={styles.sortRow}>
           <span className={styles.sortLabel}>Sort:</span>
@@ -138,7 +119,7 @@ export default function CandidateLeaderboard({
                 const effectiveTier = c.effective_tier ?? c.match_tier;
                 const tier = effectiveTier ? TIER_META[effectiveTier] : null;
                 const canOpen = c.evaluation_id !== null || c.status === "NEEDS_REVIEW" || c.status === "PARSE_FAILED";
-                const name = blindMode ? `Candidate ${c.candidate_resume_id.slice(0, 8)}` : c.candidate_name;
+                const name = c.candidate_label ?? c.candidate_name;
                 return (
                   <tr
                     key={c.candidate_resume_id}
@@ -159,7 +140,7 @@ export default function CandidateLeaderboard({
                         ) : name ?? <em className={styles.unknown}>Unknown</em>}
                       </div>
                       <div className={styles.candidateMeta}>
-                        {blindMode ? (
+                        {c.candidate_label ? (
                           <span className={styles.blindSub}>[Identity Masked for Fairness]</span>
                         ) : (
                           <>
@@ -172,7 +153,14 @@ export default function CandidateLeaderboard({
                       {c.spec_outdated && <span className={`${styles.statusPill} ${styles.pillReview}`}>Needs rerun</span>}
                       {c.has_override && <span className={`${styles.statusPill} ${styles.pillReview}`}>Recruiter override</span>}
                     </td>
-                    <td><ScoreRing score={c.overall_score} /></td>
+                    <td>
+                      <ScoreRing score={c.overall_score} />
+                      {c.category_scores?.map(row => <div key={row.category} className={styles.categoryMini}
+                        title={`${row.label}: ${row.points_earned.toFixed(1)} of ${row.points_available.toFixed(1)} points`}>
+                        <span>{row.label}</span>
+                        <progress aria-label={row.label} value={row.subscore} max={1} />
+                      </div>)}
+                    </td>
                     <td>
                       {tier ? (
                         <span className={`${styles.tierBadge} ${tier.color}`}>
@@ -197,15 +185,6 @@ export default function CandidateLeaderboard({
                           />
                         </div>
                       </div> : "—"}
-                      {c.category_scores_summary && Object.keys(c.category_scores_summary).length > 0 && (
-                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
-                          {Object.entries(c.category_scores_summary).slice(0, 3).map(([cat, pct]) => (
-                            <span key={cat} style={{ fontSize: "0.68rem", color: "#4b5563", background: "#f3f4f6", padding: "1px 6px", borderRadius: 4 }}>
-                              {cat.split("_")[0]}: {Math.round(pct)}%
-                            </span>
-                          ))}
-                        </div>
-                      )}
                     </td>
                     <td className={styles.expCell}>
                       {c.total_experience_years != null ? `${c.total_experience_years}y` : "—"}
@@ -218,11 +197,7 @@ export default function CandidateLeaderboard({
                       ) : c.rank != null ? (
                         <span className={styles.noGap}>✓ None</span>
                       ) : null}
-                      {(c.review_signals_count ?? 0) > 0 && (
-                        <span className={styles.statusPill} title="Non-scoring review signal present">
-                          ⚠️ {c.review_signals_count} review note{c.review_signals_count === 1 ? "" : "s"}
-                        </span>
-                      )}
+                      {!!c.review_signals?.length && <div className={styles.gapBadge}>{c.review_signals.length} review signal{c.review_signals.length === 1 ? "" : "s"}</div>}
                     </td>
                     <td className={styles.actionCell} onClick={(e) => e.stopPropagation()}>
                       <button

@@ -735,6 +735,10 @@ Candidate Resumes (PDF / DOCX / TXT)
 
 ### Key Screening Capabilities
 
+New JDs contain a suggested evaluation policy. Open **Screening**, select the finalized JD, review the category weights and requirement importance, and choose **Approve and activate**. Approval publishes a new specification version. Earlier evaluations retain their policy and are marked for rerun. Existing JDs without a policy continue using the legacy 70/20/10 distribution.
+
+The category editor shows available points before approval. Communication and AI proficiency require verified job-related evidence. Optional similarity and chronology review signals appear separately from the match score. Standard blind mode masks direct identifiers at the API, and Strict also hides source excerpts and identifying profile details.
+
 1. **Ollama resume profiles**
    - The worker extracts resume text and uses the local Ollama model to create a structured profile with resume excerpts. The candidate detail drawer offers JSON and Markdown downloads.
    - Start Ollama with `qwen3:4b` installed, or set `OLLAMA_RESUME_MODEL` to another installed model. An unreadable file or incomplete model response stays unranked for review.

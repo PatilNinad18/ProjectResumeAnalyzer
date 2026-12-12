@@ -6,7 +6,6 @@ interface CandidateDetailDrawerProps {
   isOpen: boolean;
   isLoading: boolean;
   candidate: CandidateEvaluationDetail | null;
-  blindMode?: boolean;
   onClose: () => void;
   onOpenRun: (resumeId: string, evaluationId: string) => Promise<void>;
   onOverride: (request: ScreeningOverrideRequest) => Promise<void>;
@@ -33,21 +32,13 @@ function RequirementRow({ eval: ev }: { eval: RequirementEvaluation }) {
     <div className={styles.reqRow}>
       <div className={styles.reqHeader}>
         <span className={styles.reqText}>{ev.requirement}</span>
-        {ev.importance && <span className={styles.reviewChip}>{ev.importance}</span>}
-        {ev.critical && !ev.importance && <span className={styles.reviewChip}>Critical</span>}
+        {ev.critical && <span className={styles.reviewChip}>Critical</span>}
         <EvalStatusBadge status={ev.status} grade={ev.evidence_grade} />
       </div>
-      {(ev.points_earned != null && ev.points_available != null) || ev.effective_weight_percent != null ? (
-        <p className={styles.reasoning}>
-          {ev.points_earned != null && ev.points_available != null && (
-            <>{points.format(ev.points_earned)} / {points.format(ev.points_available)} points</>
-          )}
-          {ev.effective_weight_percent != null && (
-            <> · Effective weight: <strong>{points.format(ev.effective_weight_percent)}%</strong></>
-          )}
-          {ev.eval_category && <> · {ev.eval_category.replace(/_/g, " ")}</>}
-        </p>
-      ) : null}
+      {ev.points_earned != null && ev.points_available != null && (
+        <p className={styles.reasoning}>{points.format(ev.points_earned)} / {points.format(ev.points_available)} points</p>
+      )}
+      {ev.matched_equivalent && <p className={styles.reasoning}>Technology match: {ev.matched_equivalent}</p>}
       {quotes.length > 0 && (
         <blockquote className={styles.evidenceQuote}>
           <span className={styles.evidenceLabel}>📄 Resume Evidence</span>
@@ -106,24 +97,20 @@ function OverrideForm({ candidate, onSave }: { candidate: CandidateEvaluationDet
   );
 }
 
-export default function CandidateDetailDrawer({ isOpen, isLoading, candidate, blindMode = false, onClose, onOpenRun, onOverride, onRerun }: CandidateDetailDrawerProps) {
-  const [evidenceFilter, setEvidenceFilter] = useState<"ALL" | "MET" | "PARTIALLY_MET" | "NOT_EVIDENCED">("ALL");
+export default function CandidateDetailDrawer({ isOpen, isLoading, candidate, onClose, onOpenRun, onOverride, onRerun }: CandidateDetailDrawerProps) {
+  const [evidenceFirst, setEvidenceFirst] = useState(false);
   if (!isOpen) return null;
 
   const tier = candidate?.match_tier ? TIER_META[candidate.match_tier] : null;
   const profile = candidate?.candidate_profile;
-  const displayName = blindMode
-    ? `Candidate ${candidate?.candidate_resume_id?.slice(0, 8) ?? ""}`
-    : (profile?.candidate_name ?? candidate?.candidate_resume_id?.slice(0, 8) ?? "Candidate");
   const mhSummary = candidate?.must_haves_summary;
   const tenureEvidence = candidate?.score_breakdown?.tenure_evidence ?? [];
   const breakdown = candidate?.score_breakdown;
-  const categoryScores = Object.values(candidate?.category_scores ?? breakdown?.category_scores ?? {});
-  const allEvals = (candidate?.detailed_evaluations ?? []).filter((e) =>
-    evidenceFilter === "ALL" ? true : e.status === evidenceFilter,
-  );
-  const mustHaveEvals = allEvals.filter((e) => e.category === "must_have");
-  const preferredEvals = allEvals.filter((e) => e.category === "preferred");
+  const evidenceGroups = [
+    { status: "MET", title: "Supporting evidence" },
+    { status: "PARTIALLY_MET", title: "Partial or unclear evidence" },
+    { status: "NOT_EVIDENCED", title: "Missing evidence" },
+  ];
 
   return (
     <>
@@ -136,9 +123,9 @@ export default function CandidateDetailDrawer({ isOpen, isLoading, candidate, bl
         <div className={styles.drawerHeader}>
           <div className={styles.headerLeft}>
             <h2 className={styles.drawerTitle}>
-              {displayName}
+              {candidate?.candidate_label ?? profile?.candidate_name ?? candidate?.candidate_resume_id?.slice(0, 8) ?? "Candidate"}
             </h2>
-            {tier && (
+            {tier && !evidenceFirst && (
               <span className={`${styles.tierBadge} ${tier.cls}`}>
                 {tier.icon} {tier.label}
               </span>
@@ -154,6 +141,7 @@ export default function CandidateDetailDrawer({ isOpen, isLoading, candidate, bl
           </div>
         ) : !candidate ? null : (
           <div className={styles.drawerBody}>
+            <label className={styles.reasoning}><input type="checkbox" checked={evidenceFirst} onChange={event => setEvidenceFirst(event.target.checked)} /> Evidence-first view</label>
             {candidate.review_reason && (
               <div className={styles.mhSummary}>
                 <span className={styles.sectionTitle}>Needs review</span>
@@ -173,7 +161,7 @@ export default function CandidateDetailDrawer({ isOpen, isLoading, candidate, bl
 
             {/* Score + profile summary */}
             <div className={styles.summaryRow}>
-              {candidate.overall_score !== null && <div className={styles.scoreBig}>
+              {candidate.overall_score !== null && !evidenceFirst && <div className={styles.scoreBig}>
                 <span className={styles.scoreNum} style={{
                   color: candidate.overall_score >= 75 ? "#16a34a"
                        : candidate.overall_score >= 50 ? "#d97706" : "#dc2626"
@@ -183,9 +171,8 @@ export default function CandidateDetailDrawer({ isOpen, isLoading, candidate, bl
                 <span className={styles.scoreSubLabel}>ATS match score</span>
               </div>}
               <div className={styles.profileMeta}>
-                {!blindMode && profile?.email && <span>✉️ {profile.email}</span>}
-                {!blindMode && profile?.phone && <span>📞 {profile.phone}</span>}
-                {blindMode && <span>🙈 Identity masked for unbiased review</span>}
+                {profile?.email && <span>✉️ {profile.email}</span>}
+                {profile?.phone && <span>📞 {profile.phone}</span>}
                 {profile?.total_experience_years != null && (
                   <span>🗓 {profile.total_experience_years}y experience</span>
                 )}
@@ -197,11 +184,18 @@ export default function CandidateDetailDrawer({ isOpen, isLoading, candidate, bl
 
             {candidate.has_resume_profile && (
               <div className={styles.profileDownloads} aria-label="Structured resume files">
-                <a href={resumeProfileDownloadUrl(candidate.job_description_id, candidate.candidate_resume_id, "json", blindMode)}>Download resume JSON</a>
-                <a href={resumeProfileDownloadUrl(candidate.job_description_id, candidate.candidate_resume_id, "md", blindMode)}>Download resume Markdown</a>
+                <a href={resumeProfileDownloadUrl(candidate.job_description_id, candidate.candidate_resume_id, "json")}>Download resume JSON</a>
+                <a href={resumeProfileDownloadUrl(candidate.job_description_id, candidate.candidate_resume_id, "md")}>Download resume Markdown</a>
               </div>
             )}
-            {candidate.evaluation_id && (
+            {!!candidate.category_scores?.length && !evidenceFirst && (
+              <div className={styles.reviewPanel}>
+                <strong>Category breakdown</strong>
+                {candidate.category_scores.map(row => <p key={row.category}>{row.label} · {points.format(row.points_earned)} / {points.format(row.points_available)} points</p>)}
+                {candidate.policy_snapshot && <p>Evaluation policy v{candidate.policy_snapshot.policy_version}</p>}
+              </div>
+            )}
+            {candidate.evaluation_id && !evidenceFirst && (
               <div className={styles.reviewPanel}>
                 <strong>Screening run</strong>
                 <p>Specification v{candidate.specification_version} · {candidate.provenance?.model_name ? `Ollama · ${candidate.provenance.model_name}` : candidate.provenance?.evaluator_engine ?? "Legacy evaluator"}</p>
@@ -219,7 +213,7 @@ export default function CandidateDetailDrawer({ isOpen, isLoading, candidate, bl
               </div>
             )}
 
-            {candidate.recruiter_override_tier && (
+            {candidate.recruiter_override_tier && !evidenceFirst && (
               <div className={styles.reviewPanel}>
                 <strong>Recruiter override</strong>
                 <p>{MATCH_TIER_LABELS[candidate.recruiter_override_tier]}{candidate.recruiter_override_score != null ? ` · ${candidate.recruiter_override_score}%` : ""} · {candidate.overridden_by}</p>
@@ -235,7 +229,7 @@ export default function CandidateDetailDrawer({ isOpen, isLoading, candidate, bl
                 </details>}
               </div>
             )}
-            {candidate.can_override && <OverrideForm key={candidate.evaluation_id} candidate={candidate} onSave={onOverride} />}
+            {candidate.can_override && !evidenceFirst && <OverrideForm key={candidate.evaluation_id} candidate={candidate} onSave={onOverride} />}
 
             {!!candidate.score_breakdown?.critical_to_verify?.length && (
               <div className={styles.reviewPanel}>
@@ -284,88 +278,19 @@ export default function CandidateDetailDrawer({ isOpen, isLoading, candidate, bl
               </div>
             )}
 
-            {/* Category-Wise Weighted Breakdown */}
-            {categoryScores.length > 0 && (
-              <div className={styles.mhSummary}>
-                <span className={styles.sectionTitle}>Category Score Breakdown</span>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(175px, 1fr))", gap: 8, marginTop: 8 }}>
-                  {categoryScores.map((cs) => (
-                    <div key={cs.category} style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 8, padding: "8px 10px" }}>
-                      <div style={{ fontSize: "0.78rem", fontWeight: 600, color: "#111827" }}>{cs.label}</div>
-                      <div style={{ fontSize: "0.86rem", fontWeight: 700, color: "#1d4ed8", marginTop: 2 }}>
-                        {points.format(cs.points_earned)} / {points.format(cs.points_available)} pts
-                      </div>
-                      <div style={{ fontSize: "0.72rem", color: "#6b7280" }}>
-                        Weight: {points.format(cs.normalized_weight_percent)}% · Subscore: {Math.round(cs.subscore * 100)}%
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Standardized Resume Card (Cognitive Fluency safeguard) */}
-            {profile && (
-              <details className={styles.reviewPanel}>
-                <summary>Standardized Resume Summary (Uniform Format)</summary>
-                <p><strong>Role / Title:</strong> {profile.current_or_last_title ?? "Not specified"}</p>
-                <p><strong>Verified Job/Internship Tenure:</strong> {profile.total_experience_years ?? 0} years</p>
-                {!blindMode && profile.companies?.length > 0 && (
-                  <p><strong>Organizations:</strong> {profile.companies.join(", ")}</p>
-                )}
-                {profile.skills?.length > 0 && (
-                  <p><strong>Extracted Skills:</strong> {profile.skills.slice(0, 20).join(", ")}</p>
-                )}
-              </details>
-            )}
-
-            {/* 3-Bucket Confirmation-Bias View Filter */}
-            {(candidate.detailed_evaluations?.length ?? 0) > 0 && (
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }} role="group" aria-label="Filter evidence buckets">
-                <span className={styles.sectionTitle} style={{ marginRight: 4 }}>Evidence View:</span>
-                {(
-                  [
-                    ["ALL", "All Criteria"],
-                    ["MET", "✓ Supporting (MET)"],
-                    ["PARTIALLY_MET", "⟳ Partial / Unclear"],
-                    ["NOT_EVIDENCED", "⚪ Missing / Gaps"],
-                  ] as const
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    className={styles.reviewButton}
-                    style={{
-                      background: evidenceFilter === val ? "#1d4ed8" : "#f3f4f6",
-                      color: evidenceFilter === val ? "#fff" : "#374151",
-                      padding: "4px 10px",
-                      fontSize: "0.76rem",
-                    }}
-                    onClick={() => setEvidenceFilter(val)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {/* Must-have evaluations */}
-            {mustHaveEvals.length > 0 && (
-              <div className={styles.section}>
-                <span className={styles.sectionTitle}>Must-Have Requirements</span>
-                <div className={styles.reqList}>
-                  {mustHaveEvals.map((ev, i) => <RequirementRow key={i} eval={ev} />)}
-                </div>
-              </div>
-            )}
-
-            {/* Preferred evaluations */}
-            {preferredEvals.length > 0 && (
-              <div className={styles.section}>
-                <span className={styles.sectionTitle}>Preferred Qualifications</span>
-                <div className={styles.reqList}>
-                  {preferredEvals.map((ev, i) => <RequirementRow key={i} eval={ev} />)}
-                </div>
+            {evidenceGroups.map(group => {
+              const rows = candidate.detailed_evaluations.filter(item => item.status === group.status);
+              return rows.length > 0 && <details open className={styles.section} key={group.status}>
+                <summary className={styles.sectionTitle}>{group.title} ({rows.length})</summary>
+                <div className={styles.reqList}>{rows.map((ev, i) => <RequirementRow key={i} eval={ev} />)}</div>
+              </details>;
+            })}
+            {!!candidate.review_signals?.length && (
+              <div className={styles.reviewPanel}>
+                <strong>Review signals</strong>
+                <ul>{candidate.review_signals.map((signal, index) => <li key={`${signal.code}-${index}`}>
+                  {signal.message}{signal.related_candidate_id ? ` (${signal.related_candidate_id})` : ""}
+                </li>)}</ul>
               </div>
             )}
 
@@ -388,20 +313,6 @@ export default function CandidateDetailDrawer({ isOpen, isLoading, candidate, bl
                     </div>
                   ))}
                 </div>
-              </div>
-            )}
-
-            {/* Non-scoring Review Signals (Hidden Text, Similarity, Anomalies, Prompt Injection) */}
-            {candidate.review_signals && candidate.review_signals.length > 0 && (
-              <div className={styles.section}>
-                <span className={styles.sectionTitle}>🔎 Review Signals (Advisory Only — Does NOT Affect Score)</span>
-                <ul className={styles.redFlagList}>
-                  {candidate.review_signals.map((sig, i) => (
-                    <li key={i} className={styles.redFlagItem}>
-                      <strong>[{sig.type.replace(/_/g, " ").toUpperCase()}]</strong> {sig.message}
-                    </li>
-                  ))}
-                </ul>
               </div>
             )}
 

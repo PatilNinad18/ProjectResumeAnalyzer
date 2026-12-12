@@ -201,6 +201,68 @@ def is_assessable(requirement: str) -> bool:
     )
 
 
+def ground_technology(criterion: dict, grade: str, ids: list[int], sources: dict, reason: str, accept_equivalents: bool):
+    """Check known named technologies against the cited work and reviewed EKG relations."""
+    from app.services.ekg.knowledge_graph import get_ekg
+
+    if criterion.get("competency") != "technical_skills":
+        return grade, ids, reason, None
+    requirement = criterion["text"]
+    graph = get_ekg()
+    named = {_canonical_term(match.group()) for match in _TECHNOLOGIES.finditer(requirement)
+             if _canonical_term(match.group()) not in {"api", "distributed systems", "c", "r", "go"}}
+
+    def entities(value):
+        return {key for key, confidence in graph.match_entities(value) if confidence >= .9
+                and key.startswith(("tool_", "lang_", "fw_"))}
+
+    requested = entities(requirement)
+    if not named and not requested:
+        return grade, ids, reason, None
+
+    direct, applied, related = [], [], []
+    for key, source in sources.items():
+        if key not in ids and source["section"] not in ("experience", "projects"):
+            continue
+        value = source["source"]
+        if _NEGATED.search(value):
+            continue
+        actual = entities(value)
+        has_activity = source["section"] != "skills" and bool(_APPLIED.search(value))
+        if requested & actual or any(_term_pattern(term).search(value) for term in named):
+            if key in ids:
+                direct.append(key)
+                if has_activity:
+                    applied.append(key)
+            continue
+        if has_activity:
+            for entity in sorted(actual):
+                for target in graph.get_related_entities(entity, ["screening_equivalent"]):
+                    if target in requested:
+                        label = f"{graph.get_entity_info(entity)['name']} → {graph.get_entity_info(target)['name']}"
+                        related.append((key, label))
+    if related and not applied:
+        key, label = related[0]
+        resolved = "FULL" if accept_equivalents and grade == "FULL" and key in ids else "PARTIAL"
+        return resolved, [key], "Applied work documents a related technology identified by the knowledge graph.", label
+    if grade == "NO_EVIDENCE":
+        return grade, ids, reason, None
+    if not direct:
+        return "NO_EVIDENCE", [], "The cited passages do not substantiate a requested technology.", None
+    if not applied and grade in ("FULL", "PARTIAL"):
+        return "MENTION", direct, "The cited passages name the technology without an applied example.", None
+    groups = [group for group in _criterion_groups(requirement) if group & named]
+    if grade == "FULL" and len(groups) > 1 and any(
+        not any(ResumeEvidence._hits([group], sources[key]["source"]) or entities(" ".join(sorted(group))) & entities(sources[key]["source"])
+                for key in applied)
+        for group in groups
+    ):
+        return "PARTIAL", direct, "Applied work supports part of the requested technology stack.", None
+    if set(direct) != set(ids):
+        return grade, direct, "Supporting passages cite the technology. Verify any remaining requirements and scope.", None
+    return grade, direct, reason, None
+
+
 class ResumeEvidence:
     def __init__(self, resume_text: str, profile: dict[str, Any], *, use_nlp_ekg: bool = False):
         self.source = " ".join(resume_text.split())

@@ -124,6 +124,10 @@ def _migrate_screening_runs() -> None:
     columns = {col["name"] for col in inspector.get_columns("candidate_evaluations")}
     resume_columns = {col["name"] for col in inspector.get_columns("candidate_resumes")}
     with engine.begin() as conn:
+        for name, sql_type in (("policy_snapshot_json", "JSON"), ("category_scores_json", "JSON"),
+                               ("review_signals_json", "JSON"), ("blind_evaluated", "BOOLEAN")):
+            if name not in columns:
+                conn.execute(text(f"ALTER TABLE candidate_evaluations ADD COLUMN {name} {sql_type}"))
         for name in ("spec_checksum", "active_run_key"):
             if name not in columns:
                 conn.execute(text(f"ALTER TABLE candidate_evaluations ADD COLUMN {name} VARCHAR(64)"))

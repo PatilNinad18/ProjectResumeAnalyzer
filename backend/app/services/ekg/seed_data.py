@@ -228,6 +228,12 @@ def get_seed_entities() -> List[EKGEntity]:
             source="seed_data_v1",
             confidence=1.0
         ),
+        EKGEntity(entity_id="tool_amazon_eks", name="Amazon EKS", entity_type=EKGEntityType.TOOL,
+                  aliases=["eks", "elastic kubernetes service"], source="aws_eks_docs", confidence=1.0),
+        EKGEntity(entity_id="fw_apache_spark", name="Apache Spark", entity_type=EKGEntityType.FRAMEWORK,
+                  aliases=["spark"], source="apache_spark_docs", confidence=1.0),
+        EKGEntity(entity_id="fw_pyspark", name="PySpark", entity_type=EKGEntityType.FRAMEWORK,
+                  aliases=[], source="apache_spark_docs", confidence=1.0),
         
         # Hardware/Embedded Tools
         EKGEntity(
@@ -411,6 +417,10 @@ def get_seed_relationships() -> List[Tuple[str, str, str, dict]]:
     """
     return [
         # Language → Framework relationships
+        ("tool_amazon_eks", "tool_kubernetes", "screening_equivalent",
+         {"source": "https://docs.aws.amazon.com/eks/latest/userguide/what-is-eks.html"}),
+        ("fw_pyspark", "fw_apache_spark", "screening_equivalent",
+         {"source": "https://spark.apache.org/docs/latest/api/python/index.html"}),
         ("lang_python", "fw_django", "used_in", {"source": "framework_docs"}),
         ("lang_python", "fw_flask", "used_in", {"source": "framework_docs"}),
         ("lang_python", "fw_fastapi", "used_in", {"source": "framework_docs"}),

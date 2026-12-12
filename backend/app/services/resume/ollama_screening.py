@@ -62,7 +62,7 @@ For a technology-specific duration, cite activity and dates from the same jobs t
 For completed degrees or credentials, a clearly named completed qualification is direct evidence.
 Treat a degree with a stated ongoing or expected completion date as partial evidence for a completed degree. For MENTION, cite a passage naming a requested skill or a specific permitted equivalent. General industry experience does not qualify for an unrelated skill.
 For hands-on work, a title, employer, or date range cannot prove application. A tool listed among skills earns MENTION even when the person has unrelated work experience. For example, Python listed under skills plus dated accounting roles is MENTION for building Python APIs.
-Use the actual passages to connect the skill to the activity. Grade each criterion strictly on its own evidence—do not let strength in an unrelated role, company, or skill inflate the grade for another criterion. Give a reason specific to that criterion. Apply the supplied guidance. Return only the schema-shaped JSON object."""
+Use the actual passages to connect the skill to the activity. Grade each criterion on its own evidence and give a reason specific to that criterion. Apply the supplied guidance. Return only the schema-shaped JSON object."""
 
 
 class ScreeningModelError(Exception):
@@ -196,6 +196,17 @@ def _valid_citations(grade: SingleGrade, evidence_ids: set[int]) -> bool:
     return bool(grade.evidence_ids) == (grade.grade != "NO_EVIDENCE") and set(grade.evidence_ids) <= evidence_ids
 
 
+def _in_evidence_order(profile: dict) -> dict:
+    """Give grading a stable passage order independent of role order or candidate rank."""
+    passages = sorted(profile["passages"], key=lambda row: (row["section"], row["text"], row["source"]))
+    remap = {row["id"]: index for index, row in enumerate(passages, 1)}
+    facts = [{"section": fact["section"], "evidence_ids": sorted(remap[key] for key in fact["evidence_ids"]),
+              "date_id": remap.get(fact["date_id"])}
+             for fact in profile["facts"]]
+    facts.sort(key=lambda row: (row["section"], row["evidence_ids"], row["date_id"] or 0))
+    return {**profile, "passages": [{**row, "id": remap[row["id"]]} for row in passages], "facts": facts}
+
+
 def _compare(model: str, criteria: list[dict], facts: list[dict], passages: list[dict]) -> dict[int, CriterionGrade]:
     evidence_ids = {row["id"] for row in passages}
     relevant_facts = []
@@ -308,14 +319,7 @@ def work_date_evidence(
     return _total_years_from_ranges(ranges), list(dict.fromkeys(quotes))
 
 
-def _ground_applied_grade(
-    criterion: dict,
-    assessment: CriterionGrade,
-    profile: dict,
-    sources: dict[int, dict],
-    *,
-    use_nlp_ekg: bool = False,
-) -> tuple[str, list[int], str]:
+def _ground_applied_grade(criterion: dict, assessment: CriterionGrade, profile: dict, sources: dict[int, dict]) -> tuple[str, list[int], str]:
     requirement = criterion["text"]
     grade, reason = assessment.grade, assessment.reason
     ids = list(dict.fromkeys(assessment.evidence_ids))
@@ -380,7 +384,7 @@ def _ground_applied_grade(
     applied = [sources[number]["source"] for number in ids if sources[number]["section"] != "skills"
                and _APPLIED.search(sources[number]["source"]) and not _NEGATED.search(sources[number]["source"])]
     if any(_term_pattern(term).search(passage) for term in anchors for passage in applied):
-        named_groups = [group & terms for group in _criterion_groups(requirement, use_nlp_ekg=use_nlp_ekg) if group & terms]
+        named_groups = [group & terms for group in _criterion_groups(requirement) if group & terms]
         if grade == "FULL" and len(named_groups) > 1 and any(
             not any(_term_pattern(term).search(passage) for term in group for passage in applied) for group in named_groups
         ):
@@ -399,22 +403,14 @@ def _ground_applied_grade(
     raise ScreeningModelError("The cited evidence does not support the Ollama grade. Review the resume and rerun.")
 
 
-def evaluate_with_ollama(
-    text: str,
-    identity: dict,
-    profile: dict,
-    spec: dict,
-    model: str,
-    *,
-    extra_review_signals: list[dict] | None = None,
-) -> dict:
-    from app.services.resume.capabilities import assess_ai_proficiency, assess_communication
-    from app.services.resume.policy import load_policy_from_spec
+def evaluate_with_ollama(text: str, identity: dict, profile: dict, spec: dict, model: str) -> dict:
+    from app.services.resume.policy import JDEvaluationPolicy, active_criteria
+    from app.services.resume.capabilities import assess_capability
+    from app.services.resume.evidence import ground_technology
 
-    policy = load_policy_from_spec(spec)
-    blind_mode = policy.optional_modules.blind_screening_mode if policy else "STANDARD"
-    use_nlp_ekg = policy.optional_modules.nlp_semantic_matching if policy else False
-
+    policy = JDEvaluationPolicy.model_validate(spec["evaluation_policy"]) if spec.get("evaluation_policy") else None
+    if policy is not None and policy.status != "APPROVED":
+        raise ScreeningModelError("The JD evaluation policy needs recruiter approval.")
     must_haves, preferred, min_years = _extract_requirements_from_spec(spec)
     guidance = {
         row["explicit_requirement"]: row["derived_interpretation"]
@@ -422,138 +418,69 @@ def evaluate_with_ollama(
         if isinstance(row, dict) and row.get("explicit_requirement") and isinstance(row.get("derived_interpretation"), list)
     }
     critical = {row["text"] for row in screening_criteria(spec) if row["critical"]}
-    policy_crit_by_text = {c.text.strip(): c for c in policy.criteria} if policy else {}
-    enabled_cat_keys = {c.category.value for c in policy.categories if c.enabled and c.weight_percent > 0} if policy else set()
-
-    all_criteria = [
-        {
-            "id": index,
-            "text": requirement,
-            "category": category,
-            "guidance": guidance.get(requirement, []),
-            "critical": category == "must_have" and requirement in critical,
-        }
+    criteria = [
+        {"id": index, "text": requirement, "category": category,
+         "guidance": guidance.get(requirement, []), "critical": category == "must_have" and requirement in critical}
         for index, (category, requirement) in enumerate(
             [("must_have", req) for req in must_haves] + [("preferred", req) for req in preferred], start=1
         )
     ]
-
-    if policy:
-        existing_texts = {c["text"].strip() for c in all_criteria}
-        next_idx = len(all_criteria) + 1
-        for item in policy.criteria:
-            if item.text.strip() in existing_texts:
-                continue
-            bucket = "must_have" if item.importance.value in ("CRITICAL", "MUST_HAVE") else "preferred"
-            all_criteria.append({
-                "id": next_idx,
-                "text": item.text,
-                "category": bucket,
-                "guidance": guidance.get(item.text, []),
-                "critical": item.importance.value == "CRITICAL",
-            })
-            next_idx += 1
-
-    # Skip criteria explicitly marked NOT_IMPORTANT or in disabled 0%-weight categories from LLM grading
-    criteria = []
-    skipped_criteria = []
-    for c in all_criteria:
-        item_p = policy_crit_by_text.get(c["text"].strip())
-        if item_p and (item_p.importance.value == "NOT_IMPORTANT" or (enabled_cat_keys and item_p.category.value not in enabled_cat_keys)):
-            skipped_criteria.append((c, item_p))
-        else:
-            criteria.append(c)
-
-    # Re-mask passages strictly if STRICT blind mode is configured
-    grading_profile = profile
-    if blind_mode == "STRICT":
-        strict_passages = []
-        for row in profile["passages"]:
-            masked, _ = anonymize_resume(
-                row["source"],
-                candidate_name=identity.get("candidate_name") or " ",
-                email=identity.get("email"),
-                phone=identity.get("phone"),
-                mode="STRICT",
-            )
-            strict_passages.append({**row, "text": masked})
-        grading_profile = {**profile, "passages": strict_passages}
-
-    grades = _grade_requirements(model, criteria, grading_profile)
-    source = {row["id"]: row for row in grading_profile["passages"]}
+    if policy is not None:
+        profile = _in_evidence_order(profile)
+        min_years = None
+        criteria = [
+            {"id": index, "requirement_id": row.requirement_id, "text": row.text,
+             "category": "must_have" if row.importance in ("MUST_HAVE", "CRITICAL") else "preferred",
+             "competency": row.category, "importance": row.importance, "minimum_years": row.minimum_years,
+             "guidance": guidance.get(row.text, []), "critical": row.importance == "CRITICAL"}
+            for index, row in enumerate(active_criteria(policy), 1)
+        ]
+    grades = _grade_requirements(model, [row for row in criteria if not row.get("minimum_years")], profile)
+    source = {row["id"]: row for row in profile["passages"]}
     original = " ".join(text.split())
     evaluated = {"must_have": [], "preferred": []}
-    for criterion, item_p in skipped_criteria:
-        evaluated[criterion["category"]].append({
-            "requirement": criterion["text"],
-            "category": criterion["category"],
-            "critical": False,
-            "status": "NOT_EVIDENCED",
-            "evidence_grade": "NO_EVIDENCE",
-            "score_weight": 0.0,
-            "evidence_quote": None,
-            "evidence_quotes": [],
-            "quote_verified": None,
-            "reasoning": "Excluded by JD evaluation policy (Not Important or category disabled).",
-            "eval_category": item_p.category.value,
-            "importance": item_p.importance.value,
-        })
+    tenure, date_quotes = work_date_evidence(profile, documented_work=identity.get("work_history"))
+    if any(quote not in original for quote in date_quotes):
+        raise ScreeningModelError("The dates used for screening could not be verified against the source.")
     for criterion in criteria:
-        assessment = grades[criterion["id"]]
-        grade, ids, reason = _ground_applied_grade(criterion, assessment, grading_profile, source, use_nlp_ekg=use_nlp_ekg)
-        quotes = [source[number]["source"] for number in ids]
-        if grade == "FULL" and (minimum := _YEARS.search(criterion["text"])):
-            documented, dates = work_date_evidence(grading_profile, set(ids), identity.get("work_history"))
+        equivalent = None
+        if required_years := criterion.get("minimum_years"):
+            credit = min(1.0, tenure / required_years)
+            grade = "FULL" if credit == 1 else "PARTIAL" if credit else "NO_EVIDENCE"
+            quotes = date_quotes
+            reason = f"Verified role dates document {tenure:.1f} years against the {required_years:g}-year minimum."
+        else:
+            assessment = grades[criterion["id"]]
+            grade, ids, reason = _ground_applied_grade(criterion, assessment, profile, source)
+            if policy is not None:
+                grade, ids, reason = assess_capability(criterion, grade, ids, source, reason)
+                grade, ids, reason, equivalent = ground_technology(
+                    criterion, grade, ids, source, reason, policy.optional_modules.accept_ekg_equivalents
+                    or any(str(option).lower().startswith("equivalents acceptable") for option in criterion["guidance"]),
+                )
+            quotes = [source[number]["source"] for number in ids]
+            credit = None
+        if not required_years and grade == "FULL" and (minimum := _YEARS.search(criterion["text"])):
+            documented, dates = work_date_evidence(profile, set(ids), identity.get("work_history"))
             if round(documented, 2) < float(minimum.group(1)):
                 grade = "PARTIAL"
                 reason = f"The cited roles document {documented:.1f} relevant years. Verify the requested duration."
             quotes = list(dict.fromkeys(quotes + dates))
         if any(not quote or quote not in original for quote in quotes):
             raise ScreeningModelError("A cited resume excerpt could not be verified against the source. Rerun screening.")
-        status, credit = GRADES[grade]
-        item_policy = policy_crit_by_text.get(criterion["text"].strip())
-        entry = {
-            "requirement": criterion["text"],
-            "category": criterion["category"],
-            "critical": criterion["critical"],
-            "status": status,
-            "evidence_grade": grade,
-            "score_weight": credit,
-            "evidence_quote": quotes[0] if quotes else None,
-            "evidence_quotes": quotes,
-            "quote_verified": True if quotes else None,
-            "reasoning": reason,
-        }
-        if item_policy:
-            entry["eval_category"] = item_policy.category.value
-            entry["importance"] = item_policy.importance.value
-        evaluated[criterion["category"]].append(entry)
-
-    if policy:
-        active_cats = {c.category.value for c in policy.criteria if c.importance.value != "NOT_IMPORTANT"}
-        if policy.optional_modules.communication_assessment and "communication" not in active_cats:
-            comm_cfg = next((c for c in policy.categories if c.category.value == "communication" and c.enabled and c.weight_percent > 0), None)
-            if comm_cfg:
-                evaluated["preferred"].append(assess_communication(text, original))
-        if policy.optional_modules.ai_proficiency_assessment and "ai_proficiency" not in active_cats:
-            ai_cfg = next((c for c in policy.categories if c.category.value == "ai_proficiency" and c.enabled and c.weight_percent > 0), None)
-            if ai_cfg:
-                evaluated["preferred"].append(assess_ai_proficiency(text, original))
-
-    tenure, date_quotes = work_date_evidence(grading_profile, documented_work=identity.get("work_history"))
-    if any(quote not in original for quote in date_quotes):
-        raise ScreeningModelError("The dates used for screening could not be verified against the source.")
+        status, base_credit = GRADES[grade]
+        evaluated[criterion["category"]].append({
+            "requirement": criterion["text"], "category": criterion["category"], "critical": criterion["critical"],
+            "status": status, "evidence_grade": grade, "score_weight": base_credit if credit is None else credit,
+            "requirement_id": criterion.get("requirement_id"), "competency": criterion.get("competency"),
+            "importance": criterion.get("importance"),
+            "matched_equivalent": equivalent,
+            "evidence_quote": quotes[0] if quotes else None, "evidence_quotes": quotes,
+            "quote_verified": True if quotes else None, "reasoning": reason,
+        })
     return build_screening_result(
-        {**identity, "total_experience_years": tenure},
-        evaluated["must_have"],
-        evaluated["preferred"],
-        min_years,
-        date_quotes,
-        injection_match=scan_for_injection(text),
+        {**identity, "total_experience_years": tenure}, evaluated["must_have"], evaluated["preferred"], min_years,
+        date_quotes, injection_match=scan_for_injection(text), policy=policy,
         provenance={"evaluator_engine": EVALUATOR_ENGINE, "model_name": model, "model_version": None,
                     "prompt_version": PROMPT_VERSION, "temperature": 0.0, "seed": SEED},
-        policy=policy.model_dump(mode="json") if policy else None,
-        resume_text=text,
-        extra_review_signals=extra_review_signals,
-        blind_evaluated=(blind_mode != "OFF"),
     )

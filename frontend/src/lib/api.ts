@@ -143,6 +143,7 @@ export interface SavedJD {
   project_id: string;
   title: string;
   specification_version: number | null;
+  policy_status?: "SUGGESTED" | "APPROVED" | null;
   spec_version_id: string | null;
   lifecycle_status: string | null;
 }

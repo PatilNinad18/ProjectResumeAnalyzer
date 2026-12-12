@@ -8,13 +8,14 @@ interface ResumeUploadZoneProps {
   uploadResult: BatchResumeUploadResponse | null;
   hasResumes: boolean;
   specFinalized: boolean;
+  policyPending?: boolean;
   specificationVersion: number | null;
   onUpload: (files: File[]) => Promise<void>;
   onScreenAll: () => Promise<void>;
 }
 
 export default function ResumeUploadZone({
-  isUploading, isScreening, uploadResult, hasResumes, specFinalized, specificationVersion, onUpload, onScreenAll,
+  isUploading, isScreening, uploadResult, hasResumes, specFinalized, policyPending, specificationVersion, onUpload, onScreenAll,
 }: ResumeUploadZoneProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -91,7 +92,7 @@ export default function ResumeUploadZone({
           <button
             className={styles.screenBtn}
             onClick={onScreenAll}
-            disabled={isScreening || isUploading || !specFinalized}
+            disabled={isScreening || isUploading || !specFinalized || policyPending}
           >
             {isScreening ? (
               <><span className={styles.spinner} /> Triggering evaluation…</>
@@ -100,7 +101,7 @@ export default function ResumeUploadZone({
             )}
           </button>
           <span className={styles.screenHint}>
-            {specFinalized ? `Evaluates resumes against finalized specification v${specificationVersion}.` : "Finalize the current job specification to enable screening."}
+            {policyPending ? "Approve the evaluation policy to enable screening." : specFinalized ? `Evaluates resumes against finalized specification v${specificationVersion}.` : "Finalize the current job specification to enable screening."}
           </span>
         </div>
       )}

@@ -9,85 +9,54 @@ export const API_BASE_SCREENING = (process.env.NEXT_PUBLIC_API_URL || "http://12
 
 export type ScreeningStatus = "QUEUED" | "ANALYZING" | "COMPLETED" | "FAILED" | "PARSE_FAILED" | "NEEDS_REVIEW";
 export type EvaluationStatus = "MET" | "PARTIALLY_MET" | "NOT_EVIDENCED";
-export type MatchTier = "STRONG_MATCH" | "POTENTIAL_MATCH" | "NOT_A_FIT";
-export type ImportanceLevel = "CRITICAL" | "MUST_HAVE" | "IMPORTANT" | "PREFERRED" | "OPTIONAL" | "NOT_IMPORTANT";
-export type EvaluationCategoryKey =
-  | "technical_skills"
-  | "relevant_experience"
-  | "domain_expertise"
-  | "analytical_ability"
-  | "communication"
-  | "leadership"
-  | "ai_proficiency"
-  | "other_role_specific";
-
-export interface CategoryWeightConfig {
-  category: EvaluationCategoryKey;
+export type BlindMode = "off" | "standard" | "strict";
+export type Importance = "CRITICAL" | "MUST_HAVE" | "IMPORTANT" | "PREFERRED" | "OPTIONAL" | "NOT_IMPORTANT";
+export interface PolicyCategory {
+  category: string;
   label: string;
   weight_percent: number;
   enabled: boolean;
-  suggested_weight_percent?: number | null;
-  rationale?: string | null;
+  suggested_weight_percent: number;
+  rationale: string;
 }
-
-export interface CriterionPolicyItem {
+export interface PolicyCriterion {
   requirement_id: string;
   text: string;
-  category: EvaluationCategoryKey;
-  importance: ImportanceLevel;
-  weight_multiplier: number;
-  effective_weight_percent?: number | null;
-  critical: boolean;
+  category: string;
+  importance: Importance;
+  minimum_years?: number | null;
 }
-
-export interface OptionalModulesConfig {
-  communication_assessment: boolean;
-  ai_proficiency_assessment: boolean;
-  similarity_detection: boolean;
-  anomaly_detection: boolean;
-  nlp_semantic_matching: boolean;
-  blind_screening_mode: "OFF" | "STANDARD" | "STRICT";
-}
-
-export interface JDEvaluationPolicy {
-  policy_version: number;
+export interface EvaluationPolicy {
   status: "SUGGESTED" | "APPROVED";
-  categories: CategoryWeightConfig[];
-  criteria: CriterionPolicyItem[];
-  optional_modules: OptionalModulesConfig;
+  policy_version: number;
+  categories: PolicyCategory[];
+  criteria: PolicyCriterion[];
+  optional_modules: {
+    communication: boolean; ai_proficiency: boolean; similarity: boolean; anomalies: boolean; accept_ekg_equivalents: boolean;
+  };
   approved_by?: string | null;
   approved_at?: string | null;
 }
-
-export interface ScreeningPolicyResponse {
+export interface PolicyResponse {
   spec_version_id: string;
   specification_version: number;
-  spec_finalized: boolean;
-  policy_is_explicit?: boolean;
-  has_tenure_target?: boolean;
-  policy: JDEvaluationPolicy;
-  validation_warnings: string[];
+  policy: EvaluationPolicy;
+  legacy: boolean;
+  warnings: string[];
 }
-
-export interface CategoryScoreBreakdown {
-  category: EvaluationCategoryKey;
+export interface CategoryScore {
+  category: string;
   label: string;
-  configured_weight_percent: number;
-  normalized_weight_percent: number;
-  subscore: number;
   points_available: number;
   points_earned: number;
-  met_count: number;
-  partial_count: number;
-  not_evidenced_count: number;
+  subscore: number;
 }
-
 export interface ReviewSignal {
-  type: string;
-  severity: "info" | "warning";
+  code: string;
   message: string;
-  details?: Record<string, unknown>;
+  related_candidate_id?: string;
 }
+export type MatchTier = "STRONG_MATCH" | "POTENTIAL_MATCH" | "NOT_A_FIT";
 
 export interface ResumeUploadItem {
   candidate_resume_id: string;
@@ -114,9 +83,9 @@ export interface RequirementEvaluation {
   evidence_quote: string | null;
   evidence_quotes?: string[];
   critical?: boolean;
-  eval_category?: EvaluationCategoryKey | null;
-  importance?: ImportanceLevel | null;
-  effective_weight_percent?: number | null;
+  competency?: string | null;
+  importance?: Importance | null;
+  matched_equivalent?: string | null;
   reasoning: string;
 }
 
@@ -145,7 +114,6 @@ export interface ScoreBreakdown {
   experience_points?: number | null;
   experience_years_required?: number | null;
   critical_to_verify?: string[];
-  category_scores?: Record<string, CategoryScoreBreakdown>;
 }
 
 export interface CandidateProfile {
@@ -177,6 +145,10 @@ export interface CandidateEvaluationDetail {
   spec_checksum?: string | null;
   can_override: boolean;
   has_resume_profile?: boolean;
+  candidate_label?: string | null;
+  policy_snapshot?: EvaluationPolicy | null;
+  category_scores?: CategoryScore[];
+  review_signals?: ReviewSignal[];
   runs: ScreeningRun[];
   override_history: ScreeningOverrideEvent[];
   status: ScreeningStatus;
@@ -193,11 +165,7 @@ export interface CandidateEvaluationDetail {
   detailed_evaluations: RequirementEvaluation[];
   validation_checkpoints: ValidationCheckpoint[];
   timeline_observations?: string[];
-  review_signals?: ReviewSignal[];
   tailored_interview_questions: string[];
-  policy_snapshot?: JDEvaluationPolicy | null;
-  category_scores?: Record<string, CategoryScoreBreakdown>;
-  blind_evaluated?: boolean;
   recruiter_override_tier?: MatchTier | null;
   recruiter_override_score?: number | null;
   override_reason?: string | null;
@@ -212,7 +180,10 @@ export interface ScreeningLeaderboardItem {
   evaluation_id: string | null;
   has_override: boolean;
   candidate_resume_id: string;
-  filename: string;
+  filename: string | null;
+  candidate_label?: string | null;
+  category_scores?: CategoryScore[];
+  review_signals?: ReviewSignal[];
   candidate_name: string | null;
   email: string | null;
   total_experience_years: number | null;
@@ -227,8 +198,6 @@ export interface ScreeningLeaderboardItem {
   status: ScreeningStatus;
   review_reason: string | null;
   spec_outdated: boolean;
-  category_scores_summary?: Record<string, number>;
-  review_signals_count?: number;
   created_at: string | null;
 }
 
@@ -240,8 +209,7 @@ export interface ScreeningLeaderboardResponse {
   specification_version: number | null;
   spec_finalized: boolean;
   criteria: ScreeningCriterion[];
-  policy?: JDEvaluationPolicy | null;
-  policy_status?: "SUGGESTED" | "APPROVED" | null;
+  policy_status?: EvaluationPolicy["status"] | null;
 }
 
 export interface ScreeningCriterion {
@@ -332,17 +300,14 @@ export async function triggerScreening(
   return res.json();
 }
 
-export function resumeProfileDownloadUrl(jdId: string, resumeId: string, format: "json" | "md", blind = false): string {
-  const qs = blind ? "?blind=true" : "";
-  return `${API_BASE_SCREENING}/api/jds/${encodeURIComponent(jdId)}/resumes/${encodeURIComponent(resumeId)}/profile/${format}${qs}`;
+export function resumeProfileDownloadUrl(jdId: string, resumeId: string, format: "json" | "md"): string {
+  return `${API_BASE_SCREENING}/api/jds/${encodeURIComponent(jdId)}/resumes/${encodeURIComponent(resumeId)}/profile/${format}`;
 }
 
 export async function fetchScreeningLeaderboard(
-  jdId: string,
-  blind = false,
+  jdId: string, blind: BlindMode = "off",
 ): Promise<ScreeningLeaderboardResponse> {
-  const qs = blind ? "?blind=true" : "";
-  const res = await fetch(`${API_BASE_SCREENING}/api/jds/${jdId}/resumes${qs}`);
+  const res = await fetch(`${API_BASE_SCREENING}/api/jds/${jdId}/resumes?blind=${blind}`, { cache: "no-store" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || `Fetch leaderboard failed (${res.status})`);
@@ -354,37 +319,14 @@ export async function fetchCandidateDetail(
   jdId: string,
   resumeId: string,
   evaluationId?: string,
-  blind = false,
+  blind: BlindMode = "off",
 ): Promise<CandidateEvaluationDetail> {
-  const params = new URLSearchParams();
-  if (evaluationId) params.set("evaluation_id", evaluationId);
-  if (blind) params.set("blind", "true");
-  const query = params.toString();
-  const res = await fetch(`${API_BASE_SCREENING}/api/jds/${jdId}/resumes/${resumeId}${query ? `?${query}` : ""}`);
+  const query = new URLSearchParams({ blind });
+  if (evaluationId) query.set("evaluation_id", evaluationId);
+  const res = await fetch(`${API_BASE_SCREENING}/api/jds/${jdId}/resumes/${resumeId}?${query}`, { cache: "no-store" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || `Fetch candidate detail failed (${res.status})`);
-  }
-  return res.json();
-}
-
-export async function fetchScreeningPolicy(jdId: string): Promise<ScreeningPolicyResponse> {
-  const res = await fetch(`${API_BASE_SCREENING}/api/jds/${jdId}/resumes/policy`);
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(typeof data.detail === "string" ? data.detail : "Could not load evaluation policy.");
-  }
-  return res.json();
-}
-
-export async function suggestScreeningPolicy(jdId: string, activateDraft = false): Promise<ScreeningPolicyResponse> {
-  const qs = activateDraft ? "?activate_draft=true" : "";
-  const res = await fetch(`${API_BASE_SCREENING}/api/jds/${jdId}/resumes/policy/suggest${qs}`, {
-    method: "POST",
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(typeof data.detail === "string" ? data.detail : "Could not suggest evaluation policy.");
   }
   return res.json();
 }
@@ -401,25 +343,23 @@ export async function saveScreeningOverride(jdId: string, resumeId: string, body
   }
 }
 
-export async function updateScreeningPolicy(
-  jdId: string,
-  specId: string,
-  criticalIds: string[],
-  policy?: JDEvaluationPolicy,
-): Promise<void> {
+export async function fetchEvaluationPolicy(jdId: string, signal?: AbortSignal): Promise<PolicyResponse> {
+  const res = await fetch(`${API_BASE_SCREENING}/api/jds/${jdId}/resumes/policy`, { signal, cache: "no-store" });
+  if (!res.ok) throw new Error("Could not load the evaluation policy.");
+  return res.json();
+}
+
+export async function approveEvaluationPolicy(jdId: string, specId: string, policy: EvaluationPolicy, reviewer: string): Promise<PolicyResponse> {
   const res = await fetch(`${API_BASE_SCREENING}/api/jds/${jdId}/resumes/policy`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      spec_version_id: specId,
-      critical_requirement_ids: criticalIds,
-      ...(policy ? { policy } : {}),
-    }),
+    body: JSON.stringify({ spec_version_id: specId, policy, approved_by: reviewer }),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(typeof data.detail === "string" ? data.detail : "Could not save the screening policy.");
   }
+  return res.json();
 }
 
 export async function deleteCandidateResume(

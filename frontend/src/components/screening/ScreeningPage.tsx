@@ -7,7 +7,7 @@ import BatchScreening from "./BatchScreening";
 import EvaluationPolicyEditor from "./EvaluationPolicyEditor";
 import { useCandidateScreening, type SortKey, type TierFilter } from "@/hooks/useCandidateScreening";
 import { listJDs, type SavedJD } from "@/lib/api";
-import type { ScreeningCriterion } from "@/lib/screening_api";
+import type { BlindMode } from "@/lib/screening_api";
 
 interface ScreeningPageProps {
   preferredJdId: string | null;
@@ -15,47 +15,17 @@ interface ScreeningPageProps {
   initialBatchIds: string[];
 }
 
-function CriticalRequirements({ criteria, onSave }: { criteria: ScreeningCriterion[]; onSave: (ids: string[]) => Promise<void> }) {
-  const [selected, setSelected] = useState(() => criteria.filter((item) => item.critical).map((item) => item.requirement_id));
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const changed = criteria.some((item) => item.critical !== selected.includes(item.requirement_id));
-  return (
-    <details className={styles.criticalPolicy}>
-      <summary>Critical requirements</summary>
-      <p>Mark must-haves that need full evidence before a result can qualify as a strong match. Saving creates a new specification and marks earlier results for rerun.</p>
-      <div className={styles.criticalOptions}>
-        {criteria.map((item) => (
-          <label key={item.requirement_id}>
-            <input type="checkbox" checked={selected.includes(item.requirement_id)} disabled={saving} onChange={(e) => {
-              const checked = e.currentTarget.checked;
-              setSelected((ids) => checked ? [...ids, item.requirement_id] : ids.filter((id) => id !== item.requirement_id));
-            }} />
-            {item.text}
-          </label>
-        ))}
-      </div>
-      {error && <p role="alert">{error}</p>}
-      <button type="button" className={styles.policyButton} disabled={!changed || saving} onClick={async () => {
-        setSaving(true);
-        setError(null);
-        try {
-          await onSave(selected);
-        } catch (e: unknown) {
-          setError(e instanceof Error ? e.message : "Could not save critical requirements.");
-        } finally {
-          setSaving(false);
-        }
-      }}>{saving ? "Saving…" : "Save critical requirements"}</button>
-    </details>
-  );
-}
-
 export default function ScreeningPage({ preferredJdId, onSelectJd, initialBatchIds }: ScreeningPageProps) {
   const [jobs, setJobs] = useState<SavedJD[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [jobsRevision, setJobsRevision] = useState(0);
   const [leaderboardRevision, setLeaderboardRevision] = useState(0);
+  const [blind, setBlind] = useState<BlindMode>("off");
+
+  useEffect(() => {
+    const saved = localStorage.getItem("screening-blind-mode");
+    if (saved === "standard" || saved === "strict") setBlind(saved);
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -74,6 +44,7 @@ export default function ScreeningPage({ preferredJdId, onSelectJd, initialBatchI
 
   const finalizedJobs = (jobs ?? []).filter((job) => job.lifecycle_status === "FINALIZED" && job.spec_version_id);
   const selectedJob = preferredJdId ? finalizedJobs.find((job) => job.jd_id === preferredJdId) : finalizedJobs[0];
+  const screenableJobs = finalizedJobs.filter(job => job.policy_status !== "SUGGESTED");
 
   return (
     <div className={styles.screeningPage}>
@@ -94,18 +65,30 @@ export default function ScreeningPage({ preferredJdId, onSelectJd, initialBatchI
       {finalizedJobs.length > 0 && (
         <>
           <label className={styles.jobSelector}>
+            Blind screening
+            <select value={blind} onChange={event => {
+              const value = event.target.value as BlindMode;
+              setBlind(value);
+              localStorage.setItem("screening-blind-mode", value);
+            }}>
+              <option value="off">Off</option>
+              <option value="standard">Standard · mask direct identifiers</option>
+              <option value="strict">Strict · hide identifying details and source excerpts</option>
+            </select>
+          </label>
+          <label className={styles.jobSelector}>
             Job description
             <select value={selectedJob?.jd_id ?? ""} onChange={(event) => onSelectJd(event.currentTarget.value)}>
               {!selectedJob && <option value="" disabled>Choose a finalized job</option>}
               {finalizedJobs.map((job) => (
-                <option key={job.jd_id} value={job.jd_id}>{job.title} · {job.project_id}</option>
+                <option key={job.jd_id} value={job.jd_id}>{job.title} · {job.project_id}{job.policy_status === "SUGGESTED" ? " · Approval required" : ""}</option>
               ))}
             </select>
           </label>
           {!selectedJob && <p role="status">The requested job has no current finalized specification.</p>}
-          {finalizedJobs.length > 1 && (
+          {screenableJobs.length > 1 && (
             <BatchScreening
-              jobs={finalizedJobs}
+              jobs={screenableJobs}
               initialJobIds={initialBatchIds}
               onViewJob={onSelectJd}
               onRequestsFinished={() => {
@@ -116,8 +99,9 @@ export default function ScreeningPage({ preferredJdId, onSelectJd, initialBatchI
           )}
           {selectedJob && (
             <JobScreening
-              key={selectedJob.jd_id}
+              key={`${selectedJob.jd_id}:${blind}`}
               job={selectedJob}
+              blind={blind}
               leaderboardRevision={leaderboardRevision}
               onPolicySaved={() => setJobsRevision((n) => n + 1)}
             />
@@ -128,20 +112,19 @@ export default function ScreeningPage({ preferredJdId, onSelectJd, initialBatchI
   );
 }
 
-function JobScreening({ job, leaderboardRevision, onPolicySaved }: {
+function JobScreening({ job, blind, leaderboardRevision, onPolicySaved }: {
   job: SavedJD;
+  blind: BlindMode;
   leaderboardRevision: number;
   onPolicySaved: () => void;
 }) {
-  const screening = useCandidateScreening();
+  const screening = useCandidateScreening(blind);
   const { setJdId, refreshLeaderboard, screeningSpec } = screening;
 
   useEffect(() => {
     setJdId(job.jd_id);
     void refreshLeaderboard();
-  }, [job.jd_id, job.spec_version_id, leaderboardRevision, screening.blindMode, refreshLeaderboard, setJdId]);
-
-  const policyPendingApproval = screeningSpec?.policy_status === "SUGGESTED";
+  }, [job.jd_id, job.spec_version_id, leaderboardRevision, refreshLeaderboard, setJdId]);
 
   return (
     <section className={styles.jobScreening} aria-labelledby="screening-job-title">
@@ -171,37 +154,21 @@ function JobScreening({ job, leaderboardRevision, onPolicySaved }: {
         </div>
       )}
 
-      {screeningSpec?.spec_finalized && screening.policyResponse ? (
-        <EvaluationPolicyEditor
-          key={`${screening.policyResponse.spec_version_id}-${screening.policyResponse.policy.policy_version}-${screening.policyResponse.policy.status}`}
-          policy={screening.policyResponse.policy}
-          policyIsExplicit={screening.policyResponse.policy_is_explicit}
-          hasTenureTarget={screening.policyResponse.has_tenure_target}
-          onSuggestPolicy={screening.handleSuggestPolicy}
-          onApprovePolicy={async (updatedPolicy) => {
-            const critIds = updatedPolicy.criteria
-              .filter((c) => c.importance === "CRITICAL")
-              .map((c) => c.requirement_id);
-            await screening.handlePolicyChange(critIds, updatedPolicy);
-            onPolicySaved();
-          }}
-        />
-      ) : (
-        screeningSpec?.spec_finalized && screeningSpec.criteria.length > 0 && (
-          <CriticalRequirements key={screeningSpec.spec_version_id} criteria={screeningSpec.criteria} onSave={async (criticalIds) => {
-            await screening.handlePolicyChange(criticalIds);
-            onPolicySaved();
-          }} />
-        )
+      {screeningSpec?.spec_finalized && screeningSpec.spec_version_id && (
+        <EvaluationPolicyEditor jdId={job.jd_id} specId={screeningSpec.spec_version_id} onSaved={() => {
+          void refreshLeaderboard();
+          onPolicySaved();
+        }} />
       )}
 
       {/* Upload zone */}
       <ResumeUploadZone
         isUploading={screening.isUploading}
         isScreening={screening.isScreening}
-        uploadResult={screening.uploadResult}
+        uploadResult={blind === "off" ? screening.uploadResult : null}
         hasResumes={screening.totalCandidates > 0}
-        specFinalized={screeningSpec?.spec_finalized === true && !policyPendingApproval}
+        specFinalized={screeningSpec?.spec_finalized === true}
+        policyPending={screeningSpec?.policy_status === "SUGGESTED"}
         specificationVersion={screeningSpec?.specification_version ?? null}
         onUpload={screening.handleUpload}
         onScreenAll={screening.handleScreenAll}
@@ -214,8 +181,6 @@ function JobScreening({ job, leaderboardRevision, onPolicySaved }: {
           totalCandidates={screening.totalCandidates}
           sortKey={screening.sortKey}
           tierFilter={screening.tierFilter}
-          blindMode={screening.blindMode}
-          onToggleBlindMode={screening.setBlindMode}
           onSortChange={(k) => screening.setSortKey(k as SortKey)}
           onTierFilterChange={(f) => screening.setTierFilter(f as TierFilter)}
           onSelectCandidate={screening.openCandidateDetail}
@@ -228,11 +193,10 @@ function JobScreening({ job, leaderboardRevision, onPolicySaved }: {
         isOpen={screening.isDrawerOpen}
         isLoading={screening.isLoadingDetail}
         candidate={screening.selectedCandidate}
-        blindMode={screening.blindMode}
         onClose={screening.closeDrawer}
         onOpenRun={screening.openCandidateDetail}
         onOverride={screening.handleOverride}
-        onRerun={screeningSpec?.spec_finalized && !policyPendingApproval ? screening.handleScreenCandidate : undefined}
+        onRerun={screeningSpec?.spec_finalized && screeningSpec.policy_status !== "SUGGESTED" ? screening.handleScreenCandidate : undefined}
       />
     </section>
   );
